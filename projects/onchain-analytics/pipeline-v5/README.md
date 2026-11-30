@@ -301,8 +301,12 @@ successful production canary.
   rows, and the final grade is written only onto the rows the clean capture itself inserted. This
   under-claims, which is the safe direction. The coverage ledger records the clean capture over
   the same range; read the grade from there when it matters.
-- **A stored row is not corrected by a re-read.** That covers the reorganisation case above. To
-  replace stored rows on purpose, delete the block range and read it again.
+- **A stored row is not corrected by a re-read.** That covers the reorganisation case above, and
+  there is no mode for correcting stored rows. Doing it by hand is more than a delete: deleting a
+  block range removes every contract's rows in that range on that chain, and leaves the coverage
+  ledger saying the range is covered, so no `daily` run or `repair` reads it again. Every affected
+  contract then needs an explicit `backfill --chains=.. --addresses=0x.. --from=N --to=N` over the
+  range, and `verify`, or a row count against the chain, to confirm the rows came back.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".
