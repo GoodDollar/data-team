@@ -30,6 +30,7 @@ import { log } from "./log.js";
 import { getReaderOverride } from "./adapters.js";
 import { rpcCall } from "./rpc.js";
 import { normaliseChunk } from "./normalise.js";
+import { skipChunksAfterFailure } from "./batch.js";
 import { fetchRange as hsFetchRange, getChainTip as hsChainTip, hasHypersync } from "./hypersync.js";
 import type { Assurance, ChunkResult, FetchResult, NetworkConfig } from "./types.js";
 
@@ -193,7 +194,22 @@ export async function rpcFetchRange(
 
   const deadline = Date.now() + CONFIG.HS_RANGE_DEADLINE_MS;
 
-  for (const c of chunks) {
+  // A failed chunk ends the read. Reading on would write later blocks above an unread gap, and a
+  // failed import must not go on to import what comes after it. Every failure branch below records
+  // its own chunk and then calls this; see skipChunksAfterFailure for why the chunks not read are
+  // still listed.
+  const stopAfter = (i: number): void => {
+    const rest = chunks.slice(i + 1);
+    skipChunksAfterFailure(result, chunks[i], rest);
+    if (rest.length > 0) {
+      log.error(`Stopped reading ${network.name} at the first failed chunk; ${rest.length} later chunk(s) not read`, {
+        failed: `${chunks[i].from}..${chunks[i].to}`, notRead: `${rest[0].from}..${rest[rest.length - 1].to}`,
+      });
+    }
+  };
+
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
     if (Date.now() > deadline) {
       result.skipped.push([c.from, c.to]);
       result.errors.push(`RPC_RANGE_DEADLINE: blocks ${c.from}..${c.to} not attempted`);
@@ -213,7 +229,8 @@ export async function rpcFetchRange(
         `chunk ${c.from}..${c.to}: every endpoint failed | ` +
         answers.map((a) => `${a.url}: ${a.error}`).join(" | ")
       );
-      continue;
+      stopAfter(i);
+      break;
     }
 
     // A result larger than the measured per-response cap is a truncation, not an answer. An
@@ -226,7 +243,8 @@ export async function rpcFetchRange(
         `chunk ${c.from}..${c.to}: an endpoint returned ${Math.max(...good.map((a) => a.logs.length))} logs ` +
         `against a measured per-response cap of ${cap}, so the answer may be truncated and is refused`
       );
-      continue;
+      stopAfter(i);
+      break;
     }
 
     // Compare by identity, take the union, and record a disagreement rather than resolving it.
@@ -311,7 +329,8 @@ export async function rpcFetchRange(
       // make the Transactions table's own definition false.
       result.skipped.push([c.from, c.to]);
       result.errors.push(`chunk ${c.from}..${c.to}: HYDRATION_FAILED ${hydrationFailed}`);
-      continue;
+      stopAfter(i);
+      break;
     }
 
     const chunk: ChunkResult = {

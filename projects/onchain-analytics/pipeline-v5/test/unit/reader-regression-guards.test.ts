@@ -145,7 +145,12 @@ describe("SA-C8: every skipped chunk is reported, not a sample of them", () => {
     expect(result.skipped).toHaveLength(9);
     expect(result.complete).toBe(false);
     // Errors are counted separately from results, so an all-failure run is never an empty answer.
-    expect(result.errors.length).toBeGreaterThanOrEqual(9);
+    // The read stops at the first failed chunk, so that chunk carries its own failure line and
+    // one STOPPED_AT_FIRST_FAILURE line names the eight chunks it never read.
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors[0]).toContain(`chunk ${from}..${from + chunk - 1}: every endpoint failed`);
+    expect(result.errors[1]).toContain(`STOPPED_AT_FIRST_FAILURE: blocks ${from + chunk}..${to}`);
+    expect(result.errors[1]).toContain("(8 chunk(s))");
     expect(result.logsSeen).toBe(0);
   });
 });
