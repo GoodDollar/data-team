@@ -50,7 +50,8 @@ export interface SimulatedTable {
 export interface SimulatedStatement {
   kind:
     | "count_matched" | "count_reorg" | "merge" | "drop" | "select_max_ts"
-    | "create_table" | "insert" | "select_coverage" | "duplicate_report" | "other";
+    | "create_table" | "insert" | "select_coverage" | "duplicate_report" | "update_assurance"
+    | "other";
   sql: string;
   params?: Record<string, unknown>;
 }
@@ -211,6 +212,24 @@ export class BigQuerySimulator implements BigQueryClientLike {
       return [[]];
     }
 
+    // `setCaptureAssurance`: raise the grade on the rows ONE capture wrote, inside a window. Modelled
+    // because whether a re-read can raise a stored row's grade depends on exactly this filter
+    // (capture_id), and an unmodelled statement would throw, be caught and logged by the pipeline,
+    // and leave every row at C for a reason that has nothing to do with the code under test.
+    if (/^\s*UPDATE\s/i.test(sql) && /SET assurance = @assurance/i.test(sql)) {
+      this.statements.push({ kind: "update_assurance", sql, params: request.params });
+      const target = /UPDATE\s+(\S+)\s+T\b/i.exec(sql);
+      if (!target || !/T\.capture_id = @captureId/.test(sql)) {
+        throw new Error(`SIM_UNEXPECTED_ASSURANCE_UPDATE:\n${sql}`);
+      }
+      const w = BigQuerySimulator.window(sql);
+      const p = (request.params ?? {}) as Record<string, any>;
+      const changed = this.rowsOf(BigQuerySimulator.shortName(target[1])).filter((r) =>
+        this.inWindow(r, w) && r.capture_id === p.captureId && r.assurance !== p.assurance);
+      for (const r of changed) r.assurance = p.assurance;
+      return [[]];
+    }
+
     if (/^\s*MERGE\s/i.test(sql)) {
       this.statements.push({ kind: "merge", sql });
       return [await this.runMerge(sql)];
@@ -267,7 +286,7 @@ export class BigQuerySimulator implements BigQueryClientLike {
 
   /** `T.a = S.a AND T.b = S.b` from the ON clause only, never from the UPDATE SET clause. */
   private static keyColumns(sql: string): string[] {
-    const onClause = /\bON\b([\s\S]*?)\bWHEN\s+MATCHED\b/i.exec(sql)?.[1]
+    const onClause = /\bON\b([\s\S]*?)\bWHEN\s+(?:NOT\s+)?MATCHED\b/i.exec(sql)?.[1]
       ?? /\bON\b([\s\S]*?)\bWHERE\b/i.exec(sql)?.[1]
       ?? sql;
     return [...onClause.matchAll(/T\.(\w+)\s*=\s*S\.\1\b/g)].map((m) => m[1]);
@@ -368,10 +387,15 @@ export class BigQuerySimulator implements BigQueryClientLike {
    *
    *   SNAPSHOT  the target's rows as they stand when the statement starts
    *   PAUSE     at the rendezvous, if a test installed one
-   *   APPLY     update the matched rows in place, append the unmatched
+   *   APPLY     update the matched rows in place if the statement has a WHEN MATCHED branch,
+   *             leave them untouched if it does not, and append the unmatched
    *
    * A row is a match candidate only when it is in the window AND its key is in staging, which is
    * the R-XPART half. Both statements matching against a pre-insert snapshot is the C1 half.
+   *
+   * WHAT HAPPENS TO A MATCHED ROW IS READ FROM THE STATEMENT, never assumed. An insert-only MERGE
+   * (no WHEN MATCHED branch) must leave a matched row exactly as stored, and a simulator that
+   * updated it anyway would let a test pass against behaviour the real statement does not have.
    */
   private async runMerge(sql: string): Promise<any[]> {
     const { target, staging } = BigQuerySimulator.tableRefs(sql);
@@ -379,6 +403,7 @@ export class BigQuerySimulator implements BigQueryClientLike {
     if (keyCols.length === 0) throw new Error(`SIM_NO_MERGE_KEY parsed from:\n${sql}`);
     const w = BigQuerySimulator.window(sql);
     const key = (r: Record<string, any>) => keyCols.map((k) => String(r[k])).join("|");
+    const updatesMatched = /\bWHEN\s+MATCHED\s+THEN\s+UPDATE\b/i.test(sql);
 
     const targetTable = this.table(target);
     const snapshot = [...targetTable.rows];
@@ -393,6 +418,7 @@ export class BigQuerySimulator implements BigQueryClientLike {
     for (const s of this.rowsOf(staging)) {
       const hit = candidates.get(key(s));
       if (hit) {
+        if (!updatesMatched) continue;
         for (const [k, v] of Object.entries(s)) {
           if (!keyCols.includes(k)) hit[k] = v;
         }

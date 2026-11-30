@@ -83,16 +83,16 @@ export const CONFIG = {
   CHUNK_SIZE_TARGET: envInt("CHUNK_SIZE_TARGET", 50_000),
 
   /**
-   * L0-9. Months of padding each side of the literal MERGE window.
+   * L0-9. Whole UTC days of padding each side of the literal MERGE window.
    *
-   * MEASURED, with its bound. An unpadded source-derived window duplicates the merge key when a
-   * log moves across a month boundary between ingestions, which is what a reorganisation near a
-   * month end does: 2 rows against 1. One month covers a displacement back to the start of the
-   * month BEFORE the source's own month, which is 31 to 62 days depending where in its month the
-   * source sits. A row displaced 95 days duplicated. Raising this is safe and costs partitions
-   * read; lowering it to zero reintroduces the duplicate.
+   * One day, the rule agreed for the daily save: the save is insert-only, and its match looks at
+   * the days the rows fall in plus a day either side. A stored row is a match candidate when its
+   * timestamp is within 1 to 2 days of the incoming row's; window.ts states the bound and why it
+   * holds. An unpadded source-derived window duplicates the merge key when a log moves across the
+   * window edge between ingestions: 2 rows against 1. Raising this widens what a re-read can match
+   * and costs partitions read; lowering it to zero reintroduces the duplicate at a day edge.
    */
-  MERGE_PADDING_MONTHS: envInt("MERGE_PADDING_MONTHS", 1),
+  MERGE_PADDING_DAYS: envInt("MERGE_PADDING_DAYS", 1),
 
   /**
    * The hard ceiling on bytes a single BigQuery job may bill, in bytes. 10 GiB.

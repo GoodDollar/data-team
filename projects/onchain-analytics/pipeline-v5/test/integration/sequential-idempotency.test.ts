@@ -58,7 +58,7 @@ describe("sequential idempotency: re-merging the same range changes nothing", ()
 
     expect(first.inserted).toBe(47);
     expect(second.inserted).toBe(0);
-    expect(second.updated).toBe(47);
+    expect(second.skipped, "the save is insert-only, so a second pass skips every stored key").toBe(47);
     expect(sim.rowsOf(RAW_LOGS_TABLE).length).toBe(47);
     expect(sim.distinctKeys(RAW_LOGS_TABLE, KEY).size).toBe(47);
   });

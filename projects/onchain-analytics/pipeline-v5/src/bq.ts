@@ -2,17 +2,21 @@
  * bq.ts -- BigQuery operations. Staging + MERGE write path, state queries.
  *
  * THE WRITE CONTRACT THIS FILE IMPLEMENTS IS L0-9, AND EVERY PART OF IT IS A MEASUREMENT.
- * Read it in warehouse/L1/06_L0Contract_v4.sql before changing anything here.
+ * Read it in warehouse/L1/06_L0Contract_v4.sql before changing anything here. Two of its rules
+ * were replaced by the design agreed for the daily save, and that file still describes the old
+ * ones: the MERGE is insert-only (no WHEN MATCHED rewrite), and its window is padded one DAY each
+ * side, not one month.
  *
  *   A MERGE with no predicate on the target scans the WHOLE target. Nothing about the statement
  *   looks wrong. RawLogs and Transactions carry require_partition_filter, which refuses it.
  *   The window has to be a LITERAL, and computing it is this program's job, because a subquery in
  *   the ON clause is refused by BigQuery outright and a predicate correlated to the source row is
  *   refused by the guard.
- *   The window is padded one month each side. Unpadded, a log that moves across a month boundary
- *   between two ingestions lands TWICE under one merge key, on an unguarded table too.
- *   A matched row is rewritten WHOLE, including block_number, block_hash and block_timestamp,
- *   because a reorganisation changes which block the log lives in.
+ *   The window is the days the rows fall in, padded one day each side. Unpadded, a log that moves
+ *   across the window edge between two ingestions lands TWICE under one merge key, on an
+ *   unguarded table too.
+ *   A row already stored is never rewritten: a matched key is skipped. A reorganisation that
+ *   moved a stored log to another block is detected and reported, not applied.
  *   Every hex identifier is lowercase before it gets here. Two spellings of one hash are two
  *   different keys, and a uniqueness test on the key cannot flag that.
  *
@@ -536,9 +540,10 @@ export async function recordCoverage(r: CoverageRecord): Promise<void> {
 // -- Staging + MERGE (the one true write path) --
 
 /**
- * Write rows into a target table, idempotently, under the L0-9 write contract.
+ * Write rows into a target table, insert-only and idempotently, under the L0-9 write contract.
  *
- * FIVE properties, each traceable to a defect that actually happened here:
+ * FIVE properties, each traceable to a defect that actually happened here or to the rule agreed
+ * for the daily save:
  *
  *   THE KEY IS PER TABLE AND INCLUDES chain_id. RawLogs is keyed (chain_id, tx_hash, log_index),
  *   Transactions (chain_id, tx_hash). The predecessor keyed on a network NAME, which the v4
@@ -550,26 +555,30 @@ export async function recordCoverage(r: CoverageRecord): Promise<void> {
  *   the entire target, which measured 0.3519 USD a run against 0.0280 scoped at 719 million rows.
  *   It cannot be derived inside the statement: a subquery in the ON clause is refused by BigQuery
  *   outright and a correlated predicate is refused by the guard. See window.ts for the padding
- *   rule and its measured bound.
+ *   rule and its bound: the days the rows fall in plus one day either side.
  *
- *   A MATCHED ROW IS REWRITTEN WHOLE. Including block_number, block_hash and block_timestamp,
- *   because a reorganisation changes which block a log lives in, and a row keeping its old block
- *   facts sits in the wrong partition, is entirely self consistent, and is invisible to every
- *   grain, referential and uniqueness test in the project.
- *
- *   PROVENANCE IS REWRITTEN TOO, WHICH REVERSES THE PREVIOUS BEHAVIOUR. ingested_at and
- *   ingestion_run_id used to be held immutable on match, on the reasoning that a re-run should
- *   leave the table byte-identical. The consequence was that a reorg-overwritten row attributed
- *   its NEW values to the run that wrote the SUPERSEDED ones, which is the exact opposite of what
- *   L0-6 exists for. First-seen provenance, if it is ever wanted, is a separate pair of columns,
- *   and IngestionCoverage already holds it.
+ *   A ROW ALREADY STORED IS NEVER OVERWRITTEN. The statement has no WHEN MATCHED branch: a key
+ *   already in the table inside the window is skipped and only new keys are inserted, so a
+ *   re-read of a range writes nothing and a stored row keeps its values and the run that first
+ *   wrote it. This replaced rewriting a matched row whole. The cost is stated rather than hidden:
+ *   a reorganisation that moved an already stored log to another block leaves the stored row
+ *   with its first block facts. Captures stay behind each chain's finality margin, which makes
+ *   that rare, but the reader can still report a range as rollback-eligible (pipeline.ts), and a
+ *   later re-read of such a range no longer corrects it. When it happens the reorg count below
+ *   detects it, logs it and records it on the capture's coverage row, and the row is left as
+ *   stored. The same rule means rows first written by a capture that later failed keep that
+ *   capture's id and its provisional grade C after a clean re-read; `setCaptureAssurance` only
+ *   grades the rows the clean capture itself inserted.
  *
  *   THE STAGING SET IS DE-DUPLICATED IN PROCESS FIRST. Two source rows with one key make BigQuery
  *   reject the whole MERGE, so a single repeated log would fail an entire backfill.
  *
- * Returns the real insert and update split, measured against the table, not the row count handed
- * in. Reporting rows.length as "merged" says how many were OFFERED and nothing about what the
- * table did with them.
+ *   ONE WRITER AT A TIME. A cross-process lease excludes a second writer on the same host; see
+ *   C1 below.
+ *
+ * Returns the real split between rows inserted and rows skipped as already present, measured
+ * against the table, not the row count handed in. Reporting rows.length as "merged" says how many
+ * were OFFERED and nothing about what the table did with them.
  */
 export async function stageAndMerge(
   tableId: string,
@@ -577,8 +586,8 @@ export async function stageAndMerge(
   schema: SchemaField[],
   runId: string,
   window: MergeWindow
-): Promise<{ offered: number; distinct: number; inserted: number; updated: number; reorgSuspects: number }> {
-  if (rows.length === 0) return { offered: 0, distinct: 0, inserted: 0, updated: 0, reorgSuspects: 0 };
+): Promise<{ offered: number; distinct: number; inserted: number; skipped: number; reorgSuspects: number }> {
+  if (rows.length === 0) return { offered: 0, distinct: 0, inserted: 0, skipped: 0, reorgSuspects: 0 };
 
   const keyCols = MERGE_KEYS[tableId];
   if (!keyCols) {
@@ -620,17 +629,18 @@ export async function stageAndMerge(
   // R-XPART, AND THE BOUND OF THE FIX, STATED WHERE THE STATEMENT IS BUILT.
   //
   // The window below is a literal on the target, derived by `windowForRows` from the INCOMING
-  // rows: their min and max block_timestamp, truncated to whole months and padded one month each
+  // rows: their min and max block_timestamp, truncated to whole UTC days and padded one day each
   // side. A target row OUTSIDE that window is not a match candidate, so WHEN NOT MATCHED inserts
   // a second row under a key that already exists. That is ordinary MERGE semantics, it reproduced
   // on an unguarded table of the same shape, and it is invisible to any comparison of values.
   //
-  // THE PADDING IS WHAT BOUNDS IT, AND THE BOUND IS FINITE: one month of padding covers a
-  // displacement back to the start of the month BEFORE the source's own month, which is 31 to 62
-  // days depending where in its month the source sits. A row displaced 95 days WAS MEASURED TO
-  // DUPLICATE. So this is a fix within a bound, NOT a general solution -- the general solution is
-  // a key directory that records where each key already lives, and it is deliberately deferred
-  // because nothing here writes outside a recent window today.
+  // THE PADDING IS WHAT BOUNDS IT, AND THE BOUND IS FINITE: a stored row is a match candidate
+  // when its timestamp is within 1 to 2 days of the incoming row's, depending on the time of day.
+  // A reorganisation moves a log by seconds, and the pipeline stays behind the finality margin,
+  // so only a re-read that moved a row by more than a day would insert a twin. This is a fix
+  // within a bound, NOT a general solution -- the general solution is a key directory that
+  // records where each key already lives, deliberately deferred because nothing here writes
+  // outside a recent window.
   //
   // What closes the gap between the bound and the general case is not a wider window, it is that
   // an out-of-bound duplicate is DETECTED rather than silent: see `verifyMergeKeyUniqueness`.
@@ -721,8 +731,10 @@ export async function stageAndMerge(
     const before = Number((await bqQuery(matchedSql))[0]?.n ?? 0);
 
     // A key that already exists but now sits under a different block hash is a reorganisation,
-    // and it is surfaced as data rather than applied in silence. Carries the window for the same
-    // reason the MERGE does.
+    // and it is surfaced as data rather than passed over in silence. The save is insert-only, so
+    // the stored row is NOT rewritten: it keeps the block facts it was first written with, and
+    // this count is what tells anyone it may now be wrong. Carries the window for the same reason
+    // the MERGE does.
     let reorgSuspects = 0;
     if (live.has("block_hash")) {
       const r = await bqQuery(`
@@ -739,37 +751,32 @@ export async function stageAndMerge(
         log.error(
           `REORG SUSPECTED: ${reorgSuspects} existing row(s) in ${tableId} carry a different ` +
           `block_hash than the chain now reports for the same (${keyCols.join(", ")}). ` +
-          `They are being rewritten WHOLE, including their block facts and their provenance.`,
+          `The save is insert-only, so they are KEPT AS STORED, with the block facts they were ` +
+          `first written with; check those blocks on chain.`,
           { tableId, runId }
         );
       }
     }
 
-    // Everything that is not a key column is rewritten. Nothing is held immutable: a row's values
-    // and the run that produced them have to agree, and after an overwrite the producing run is
-    // this one.
-    const updateClause = cols
-      .filter((c) => !keyCols.includes(c))
-      .map((c) => `T.${c} = S.${c}`)
-      .join(", ");
-
+    // INSERT ONLY. There is deliberately no WHEN MATCHED branch: a key already stored inside the
+    // window is skipped, so a stored row is never overwritten, including by a re-read of its own
+    // range. Only keys the table does not hold yet are inserted.
     await bqQuery(`
       MERGE ${productionRef} AS T
       USING ${stagingRef} AS S
         ON ${onClause}
-      WHEN MATCHED THEN UPDATE SET ${updateClause}
       WHEN NOT MATCHED THEN INSERT (${cols.join(", ")}) VALUES (${cols.map((c) => `S.${c}`).join(", ")})
     `);
 
     const after = Number((await bqQuery(matchedSql))[0]?.n ?? 0);
     const inserted = after - before;
-    const updated = deduped.length - inserted;
+    const skipped = deduped.length - inserted;
 
-    log.info(`MERGE complete: ${inserted} inserted, ${updated} updated`, {
+    log.info(`MERGE complete: ${inserted} inserted, ${skipped} already present and skipped`, {
       tableId, offered: rows.length, distinct: deduped.length, reorgSuspects,
       window: `${window.fromTs} to ${window.toTs}`, partitions: spans,
     });
-    return { offered: rows.length, distinct: deduped.length, inserted, updated, reorgSuspects };
+    return { offered: rows.length, distinct: deduped.length, inserted, skipped, reorgSuspects };
   } finally {
     try {
       await bqQuery(`DROP TABLE IF EXISTS ${stagingRef}`);
@@ -883,9 +890,10 @@ export async function duplicateReport(tableId: string, chainId: number): Promise
  * Assert that a table holds exactly one row per merge key, and say so loudly when it does not.
  *
  * THIS IS THE OTHER HALF OF R-XPART, AND THE HALF THAT IS NOT BOUNDED. The padded MERGE window
- * prevents a duplicate for a displacement of up to 31 to 62 days; a row displaced 95 days was
- * measured to duplicate anyway. That residue is accepted deliberately -- the general fix is a key
- * directory, which is deferred because nothing writes outside a recent window today -- but
+ * prevents a duplicate for a displacement of up to 1 to 2 days (the days written plus one day
+ * either side); a row displaced further would duplicate. That residue is accepted deliberately
+ * -- the general fix is a key directory, which is deferred because nothing writes outside a
+ * recent window today -- but
  * accepting a residue is only defensible if the residue is VISIBLE. Silence is what made every
  * duplicate incident in this project expensive: the rows were wrong and every count, grain and
  * referential test passed.
@@ -909,8 +917,8 @@ export async function verifyMergeKeyUniqueness(
       `${report.distinctKeys} distinct merge keys, so ${report.phantomRows} are phantoms. The ` +
       `duplicated keys sit between blocks ${report.minBlock} and ${report.maxBlock} ` +
       `(${report.minTs} to ${report.maxTs}). A MERGE whose target window did not cover an ` +
-      `already-present row inserts a second row under its key; one month of padding bounds that ` +
-      `to a displacement of 31 to 62 days and a larger one is not covered. Repair with ` +
+      `already-present row inserts a second row under its key; one day of padding bounds that ` +
+      `to a displacement of 1 to 2 days and a larger one is not covered. Repair with ` +
       `dedupTable, which deletes the surplus copies in place.`,
       { tableId, chainId, phantomRows: report.phantomRows }
     );

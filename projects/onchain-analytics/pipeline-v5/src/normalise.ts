@@ -5,9 +5,9 @@
  * WHY THIS IS A CORRECTNESS RULE AND NOT A STYLE ONE. L0-9 part 5. `tx_hash` is part of the merge
  * key of both RawLogs and Transactions. Two spellings of one hash are two different keys, so the
  * same log lands twice, and a uniqueness test on the key CANNOT flag it because the two rows
- * genuinely have different keys. Nothing downstream can detect it either: the next correctly
- * scoped MERGE updates both copies to identical content, so the duplicate is invisible to every
- * comparison of values.
+ * genuinely have different keys. Nothing downstream can detect it either: both copies carry
+ * identical content apart from the spelling, so the duplicate is invisible to every comparison of
+ * values.
  *
  * WHY THE HAZARD IS REAL RATHER THAN THEORETICAL. An RPC node and an index return lowercase. An
  * explorer API returns EIP-55 checksummed mixed case. This warehouse plans to read from all three,
