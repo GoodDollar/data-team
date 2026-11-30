@@ -57,8 +57,8 @@ The properties below follow from that, and every one of them is load bearing.
 
 | Property | Why |
 | - | - |
-| The write path is a staging table plus a `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions | Re-running a range is free, which is the precondition for everything else here |
-| Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written, truncated to whole months and padded one month each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured |
+| The write path is a staging table plus an **insert-only** `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions. A key already stored is skipped, never overwritten | Re-running a range is free and changes nothing already stored, which is the precondition for everything else here |
+| Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written: the whole UTC days they fall in, padded one day each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured. A stored row is matched when it sits within 1 to 2 days of the incoming one. The table is partitioned by month, so a day's save reads one monthly partition, two at a month edge, and a write spanning several months reads each of them |
 | Resume comes from the **coverage ledger**, never from `MAX(block_number)` | A watermark meaning "the furthest row I happen to hold" cannot represent a hole, and this pipeline has already created one |
 | A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
 | Buffers flush on a **block boundary** | A write never splits a block in the first place |
@@ -68,10 +68,14 @@ The properties below follow from that, and every one of them is load bearing.
 Two more rules the write path enforces, both silent when broken. **Every hex identifier is
 lowercased at the point a reader's output enters the pipeline**, because two spellings of one
 transaction hash are two different merge keys, so the same log lands twice under keys a
-uniqueness test on the key cannot flag. And **a matched row is rewritten whole**, including its
-block number, block hash, block timestamp and the run that wrote it, because a reorganisation
-changes which block a log lives in and a row keeping its old block facts is self consistent, sits
-in the wrong partition, and passes every test.
+uniqueness test on the key cannot flag. And **a stored row is never rewritten**, so it keeps the
+values and the run that first wrote it. The cost of that is stated rather than hidden: a
+reorganisation that moved an already stored log to another block leaves the stored row with its
+first block number, block hash and block timestamp. Every capture stays behind its chain's
+finality margin, which makes that rare, but the reader can still report a range as
+`rollback_eligible`, and the re-read of such a range no longer corrects what was stored. When it
+happens the save logs `REORG SUSPECTED` and records the count on the capture's coverage row, and
+the row is left as stored.
 
 And one thing that is new rather than fixed: **the contracts keep their own ledgers, and now we
 ask them.** `getClaimerCount(day)` and `getClaimAmount(day)` on the UBIScheme, and `stats()` on
@@ -237,7 +241,7 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | `verify` reports days as `amount_unreadable` | A value in `log_data` exceeded what the decoder can represent. It is reported rather than summed as a zero |
 | A run exits 1 with skipped chunks | The coverage row already holds the exact ranges. `repair` is the route; `backfill --from --to` is the manual one |
 | A range looks empty and you do not believe it | `calibrate --from --to`, which repeats the identical query against every source |
-| `REORG SUSPECTED` in the log | The row has already been rewritten whole, including its block facts and provenance, and the coverage row records it. Nothing manual is needed |
+| `REORG SUSPECTED` in the log | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). Check the block on chain before trusting those rows' block number, hash and timestamp |
 
 ---
 
@@ -289,6 +293,13 @@ successful production canary.
   is resolved from the reference seed's block ranges rather than by reading the proxy slot at
   each row's own block, which would be one archive call per log. A block the seed does not cover
   yields `unresolved` with a null era index, which is a real answer and is not era 1.
+- **Rows first written by a capture that later failed keep that capture's id and grade C.** The
+  save never rewrites a stored row, so when the next run re-reads the range cleanly it skips those
+  rows, and the final grade is written only onto the rows the clean capture itself inserted. This
+  under-claims, which is the safe direction. The coverage ledger records the clean capture over
+  the same range; read the grade from there when it matters.
+- **A stored row is not corrected by a re-read.** That covers the reorganisation case above. To
+  replace stored rows on purpose, delete the block range and read it again.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".

@@ -181,14 +181,14 @@ async function scenario(
   // while the winner still holds it and the two always overlap no matter how perfectly they
   // serialised.
   //
-  // The insert/update split is the real discriminator and is unambiguous. Serialised, the first
-  // writer inserts every key and the second finds them all present and UPDATES them. Concurrent
+  // The insert/skip split is the real discriminator and is unambiguous. Serialised, the first
+  // writer inserts every key and the second finds them all present and SKIPS them. Concurrent
   // -- which is the incident -- both writers match against a target snapshot taken before the
   // other inserted, so BOTH insert and the table holds two rows per key. So: exactly one worker
-  // inserting everything and exactly one updating everything IS the proof of exclusion.
+  // inserting everything and exactly one skipping everything IS the proof of exclusion.
   const insertedAll = merged.filter((w) => w.parsed!.inserted === expectedKeys).length;
-  const updatedAll = merged.filter((w) => w.parsed!.updated === expectedKeys).length;
-  const serialisedBySplit = merged.length === 2 && insertedAll === 1 && updatedAll === 1;
+  const skippedAll = merged.filter((w) => w.parsed!.skipped === expectedKeys).length;
+  const serialisedBySplit = merged.length === 2 && insertedAll === 1 && skippedAll === 1;
 
   const intervals = merged
     .map((w) => ({ from: w.parsed!.startedAt as number, to: w.parsed!.finishedAt as number }))
@@ -202,15 +202,15 @@ async function scenario(
     workers: [a, b].map((w) => ({
       label: w.label, exit_code: w.exitCode, outcome: w.parsed?.outcome ?? "no-output",
       pid: w.parsed?.pid ?? null, inserted: w.parsed?.inserted ?? null,
-      updated: w.parsed?.updated ?? null, message: w.parsed?.message ?? null,
+      skipped: w.parsed?.skipped ?? null, message: w.parsed?.message ?? null,
       stdout_tail: w.parsed ? null : w.stdout.slice(-2000),
     })),
     merged_count: merged.length,
     refused_count: refused.length,
     errored_count: errored.length,
-    serialised_by_insert_update_split: serialisedBySplit,
+    serialised_by_insert_skip_split: serialisedBySplit,
     workers_inserting_every_key: insertedAll,
-    workers_updating_every_key: updatedAll,
+    workers_skipping_every_key: skippedAll,
     // Recorded, never gated on: this is always true when a waiter is given time, because the
     // interval includes the wait. See the note above.
     merge_intervals_overlapped: overlapped,
@@ -289,7 +289,7 @@ async function main(): Promise<void> {
   // reading a boolean.
   const clauses: Record<string, boolean> = {
     "clause1 serialise or one fails nonzero":
-      findings.serialise.serialised_by_insert_update_split
+      findings.serialise.serialised_by_insert_skip_split
       || findings.serialise.refused_count === 1,
     "clause1 refusal exits nonzero":
       findings.refuse.refused_count === 1
