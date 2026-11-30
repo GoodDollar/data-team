@@ -61,6 +61,7 @@ The properties below follow from that, and every one of them is load bearing.
 | Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written: the whole UTC days they fall in, padded one day each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured. A stored row is matched when it sits within 1 to 2 days of the incoming one. The table is partitioned by month, so a day's save reads one monthly partition, two at a month edge, and a write spanning several months reads each of them |
 | Resume comes from the **coverage ledger**, never from `MAX(block_number)` | A watermark meaning "the furthest row I happen to hold" cannot represent a hole, and this pipeline has already created one |
 | A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
+| Each chain's save ends with a **duplicate-key check** over the days it wrote, plus a day either side | BigQuery enforces no unique key, so a duplicate never errors and counts just double. The check counts stored rows against distinct keys in `RawLogs` and `Transactions`. A duplicate fails the run and sends its own Slack alert (`DUPLICATE_KEYS`). A check that cannot run, or that reads no rows, fails the run too (`DUPLICATE_CHECK_FAILED`), and the run's failure alert carries it. It reads only those days, never all history. `repair` runs the same check once, at the end, over every day its re-reads wrote |
 | Buffers flush on a **block boundary** | A write never splits a block in the first place |
 | A chunk that returns nothing is a **negative to confirm**, not a result | An identical repeated log query on these endpoints returned zero seven times in ten one day and three times in ten the day before, with no errors raised |
 | A short collection is a **failure**, not an empty one | HyperSync announces truncation through `nextBlock`. A caller that ignores it reads truncation as absence |
@@ -238,6 +239,8 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | `coverage` reports a contract with no capture at all | `backfill --chains=.. --addresses=0x.. --from=N --to=N`, because no range has ever been read for it |
 | `verify` reports days as `missing` | `repair`, then `verify --days=...` |
 | `verify` reports days as `duplicated` | `dedup --dry-run`, then `dedup` |
+| A `DUPLICATE_KEYS` alert, run exits nonzero | `dedup --dry-run`, then `dedup`. The check only looks at the days a save wrote plus a day either side, so once later runs move past the duplicated day it stops alerting while the duplicate is still there |
+| `DUPLICATE_CHECK_FAILED` | The check's query failed, for example on permissions or the cost ceiling, and the run failed rather than pass unchecked. Fix the cause and run again |
 | `verify` reports days as `amount_unreadable` | A value in `log_data` exceeded what the decoder can represent. It is reported rather than summed as a zero |
 | A run exits 1 with skipped chunks | The coverage row already holds the exact ranges. `repair` is the route; `backfill --from --to` is the manual one |
 | A range looks empty and you do not believe it | `calibrate --from --to`, which repeats the identical query against every source |
@@ -303,6 +306,14 @@ successful production canary.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".
+- **The duplicate check sees the days a save wrote plus a day either side, and no further.** A
+  second copy of a key stored further away is not looked for at the end of a save. The
+  full-history check, `verifyMergeKeyUniqueness`, is run by hand after a migration or a large
+  backfill. The tables are partitioned by month, so the check reads every month a run wrote into:
+  one or two for a daily run, and for a backfill one statement per run of days, which a single
+  run covering several years of one chain could push past the 10 GiB per-job ceiling. The check
+  would then be refused and the run would fail with `DUPLICATE_CHECK_FAILED`; split such a
+  backfill into shorter runs.
 - **Empty-chunk confirmation is expensive on sparse ranges.** Each empty chunk costs one
   JSON-RPC query per endpoint per sub-range. `CONFIRM_EMPTY_CHUNKS=false` turns it off, and
   turning it off is how a false zero becomes a permanent gap.

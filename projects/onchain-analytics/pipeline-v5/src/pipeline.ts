@@ -42,13 +42,14 @@ import { confirmEmptyRange } from "./rpc.js";
 import { targetsFor, eraIndexFor, partitionByReleaseScope } from "./registry.js";
 import { rawLogRows, transactionRows, missingTransactionCount } from "./rawrow.js";
 import { projectChunk, projectFetchResult, unionRange } from "./batch.js";
-import { windowForRows, widen } from "./window.js";
+import { windowForRows, widen, utcDayOf, windowsForDays } from "./window.js";
 import {
   ensureInfraTables, stageAndMerge, recordCoverage, getMaxBlockTimestamp, setCaptureAssurance,
+  duplicateReport,
 } from "./bq.js";
 import { loadCoverage, computeResumePoint } from "./coverage.js";
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
-import { alertStaleness } from "./slack.js";
+import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
@@ -72,6 +73,93 @@ let captureSeq = 0;
 function captureIdFor(target: CaptureTarget, fromBlock: number, toBlock: number): string {
   captureSeq += 1;
   return `${RUN_ID}:${captureSeq}:${target.chainId}:${target.address}:${fromBlock}-${toBlock}`;
+}
+
+/**
+ * The UTC days each table was offered rows on, per chain, in this run. Read by the duplicate check
+ * at the end of each chain's save. Recorded BEFORE the MERGE, so a MERGE that throws after writing
+ * is still checked. Per process, like `captureSeq`, and cleared when a run starts.
+ */
+const savedDays = new Map<string, { tableId: string; chainId: number; network: string; days: Set<string> }>();
+
+function recordSavedDays(tableId: string, chainId: number, network: string, rows: Record<string, any>[]): void {
+  const k = `${tableId}|${chainId}`;
+  const entry = savedDays.get(k) ?? { tableId, chainId, network, days: new Set<string>() };
+  for (const r of rows) entry.days.add(utcDayOf(r));
+  savedDays.set(k, entry);
+}
+
+/**
+ * The duplicate-key check at the end of a save: for each table a chain's save wrote into, count
+ * stored rows against distinct keys over the days written plus one day either side.
+ *
+ * BigQuery enforces no unique key, so a duplicate never errors; counts just double, which is how the
+ * old tables collected 43,000 phantom claim rows. A duplicate here is a FAILED unit, so the run
+ * exits nonzero, and it gets its own Slack alert because the general failure alert carries only the
+ * first few problems. A check that could not run is a failed unit too, because a check that silently
+ * did not run reads exactly like a clean one. A clean check adds no unit.
+ *
+ * SCOPE, AS AGREED: the days written and a day either side, never all history. A twin further away
+ * than that is not looked for here; the full-history check (`verifyMergeKeyUniqueness`) is run by
+ * hand. The insert-only MERGE matches over the same window, so this is where a second writer on
+ * another machine, which the same-host lease cannot exclude, would show up.
+ *
+ * COST. The tables are partitioned by month, so each statement reads the monthly partitions its
+ * window touches (one for a daily run, two at a month edge), limited to the key columns, block
+ * number and block timestamp, and to this chain by the first clustering column. A long backfill
+ * is one statement per run of days, so its cost grows with the months it wrote; one run covering
+ * several years of a chain could pass the per-job byte ceiling, in which case the check is
+ * refused and the run fails with DUPLICATE_CHECK_FAILED rather than passing unchecked.
+ *
+ * With a chain id, checks and forgets that chain's entries; without one, all of them (repair).
+ */
+export async function checkSavedDays(chainId?: number): Promise<UnitOutcome[]> {
+  const outcomes: UnitOutcome[] = [];
+  for (const [k, entry] of [...savedDays.entries()]) {
+    if (chainId !== undefined && entry.chainId !== chainId) continue;
+    savedDays.delete(k);
+    const { tableId, network } = entry;
+    for (const w of windowsForDays(entry.days, CONFIG.MERGE_PADDING_DAYS)) {
+      const span = `${w.fromTs} to ${w.toTs}`;
+      try {
+        const report = await duplicateReport(tableId, entry.chainId, w);
+        const fields = {
+          tableId, network, window: span, storedRows: report.storedRows,
+          distinctKeys: report.distinctKeys, phantomRows: report.phantomRows,
+        };
+        // This save offered rows on these days, so a check that read no rows at all looked in the
+        // wrong place (or the save stored nothing), and an empty answer must not pass as a clean one.
+        if (report.storedRows === 0) {
+          throw new Error("it read no rows over days this save offered rows on, so it cannot vouch for them");
+        }
+        if (report.phantomRows === 0) {
+          log.info(`Duplicate check clean: ${tableId} on ${network}, ${report.distinctKeys} key(s), one row each`, fields);
+          continue;
+        }
+        const detail =
+          `DUPLICATE_KEYS: ${tableId} on ${network} holds ${report.storedRows} rows over ` +
+          `${report.distinctKeys} keys between ${span}, so ${report.phantomRows} are extra copies, ` +
+          `on blocks ${report.minBlock}..${report.maxBlock} (${report.minTs} to ${report.maxTs}). ` +
+          `Repair with dedup.`;
+        log.error(detail, fields);
+        outcomes.push(unit("failed", tableId, detail, {
+          chainId: entry.chainId,
+          fromBlock: report.minBlock ?? undefined, toBlock: report.maxBlock ?? undefined,
+        }));
+        // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
+        try {
+          await alertDuplicateKeys(RUN_ID, tableId, network, report.phantomRows, detail);
+        } catch (e: any) {
+          log.error(`Could not send the duplicate-key alert for ${tableId} on ${network}: ${e.message}`);
+        }
+      } catch (e: any) {
+        const detail = `DUPLICATE_CHECK_FAILED: the duplicate check on ${tableId} on ${network} over ${span} could not run: ${e.message}`;
+        log.error(detail);
+        outcomes.push(unit("failed", tableId, detail, { chainId: entry.chainId }));
+      }
+    }
+  }
+  return outcomes;
 }
 
 /** The common part of a coverage row, so no call site can forget a field. */
@@ -329,6 +417,7 @@ function makeSink(p: PreparedCapture) {
       const w = windowForRows(logBuffer, CONFIG.MERGE_PADDING_DAYS);
       if (w === null) throw new Error("L0_9: rows to write but no window could be derived");
       writtenWindow = widen(writtenWindow, w);
+      recordSavedDays(RAW_LOGS_TABLE, target.chainId, network.name, logBuffer);
       const r = await stageAndMerge(RAW_LOGS_TABLE, logBuffer, RAW_LOGS_SCHEMA, RUN_ID, w);
       inserted += r.inserted;
       skipped += r.skipped;
@@ -340,6 +429,7 @@ function makeSink(p: PreparedCapture) {
       const w = windowForRows(txBuffer, CONFIG.MERGE_PADDING_DAYS);
       if (w === null) throw new Error("L0_9: transactions to write but no window could be derived");
       writtenWindow = widen(writtenWindow, w);
+      recordSavedDays(TRANSACTIONS_TABLE, target.chainId, network.name, txBuffer);
       const r = await stageAndMerge(TRANSACTIONS_TABLE, txBuffer, TRANSACTIONS_SCHEMA, RUN_ID, w);
       txInserted += r.inserted;
       txSkipped += r.skipped;
@@ -865,6 +955,7 @@ async function recordGlobalRefusal(
  */
 export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   await ensureInfraTables();
+  savedDays.clear();
 
   const summary = new RunSummary();
   const networks = selectedNetworks(opts.chains);
@@ -958,12 +1049,18 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
     // ONE batched read for the whole chain, which is finding H2. The loop that used to sit here
     // called the reader once per contract over overlapping ranges, while every reader in this
     // codebase has always accepted a list of addresses.
-    for (const outcome of await captureChain(network, targets, opts)) {
-      summary.add(outcome);
-      // Only the log grain feeds this counter. It is persisted as `totalRowsMerged` and has
-      // always meant RawLogs rows; adding the transaction rows to it would change what a
-      // shipped column means rather than report a new fact.
-      if (outcome.grain === RAW_LOGS_TABLE) totalRows += outcome.rows;
+    try {
+      for (const outcome of await captureChain(network, targets, opts)) {
+        summary.add(outcome);
+        // Only the log grain feeds this counter. It is persisted as `totalRowsMerged` and has
+        // always meant RawLogs rows; adding the transaction rows to it would change what a
+        // shipped column means rather than report a new fact.
+        if (outcome.grain === RAW_LOGS_TABLE) totalRows += outcome.rows;
+      }
+    } finally {
+      // The chain's save ends with the duplicate check over the days it wrote, whether or not the
+      // read finished: rows written before a failed chunk are the ones most worth checking.
+      for (const outcome of await checkSavedDays(network.chainId)) summary.add(outcome);
     }
   }
 
