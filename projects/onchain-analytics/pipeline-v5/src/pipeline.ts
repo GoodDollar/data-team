@@ -298,12 +298,15 @@ function makeSink(p: PreparedCapture) {
   let logBuffer: Record<string, any>[] = [];
   let txBuffer: Record<string, any>[] = [];
   let lastBlockInBuffer = -1;
+  // The save is insert-only, so a row offered to it is either inserted or skipped as already
+  // present. Nothing is ever updated, and the coverage rows' rows_updated is written 0.
   let inserted = 0;
-  let updated = 0;
+  let skipped = 0;
   let distinctOffered = 0;
   let reorgSuspects = 0;
   let txInserted = 0;
-  let txUpdated = 0;
+  let txSkipped = 0;
+  let txReorgSuspects = 0;
   let missingTx = 0;
   let logsSeen = 0;
   const emptyChunks: [number, number][] = [];
@@ -324,23 +327,24 @@ function makeSink(p: PreparedCapture) {
    */
   const flush = async () => {
     if (logBuffer.length > 0) {
-      const w = windowForRows(logBuffer, CONFIG.MERGE_PADDING_MONTHS);
+      const w = windowForRows(logBuffer, CONFIG.MERGE_PADDING_DAYS);
       if (w === null) throw new Error("L0_9: rows to write but no window could be derived");
       writtenWindow = widen(writtenWindow, w);
       const r = await stageAndMerge(RAW_LOGS_TABLE, logBuffer, RAW_LOGS_SCHEMA, RUN_ID, w);
       inserted += r.inserted;
-      updated += r.updated;
+      skipped += r.skipped;
       distinctOffered += r.distinct;
       reorgSuspects += r.reorgSuspects;
       logBuffer = [];
     }
     if (txBuffer.length > 0) {
-      const w = windowForRows(txBuffer, CONFIG.MERGE_PADDING_MONTHS);
+      const w = windowForRows(txBuffer, CONFIG.MERGE_PADDING_DAYS);
       if (w === null) throw new Error("L0_9: transactions to write but no window could be derived");
       writtenWindow = widen(writtenWindow, w);
       const r = await stageAndMerge(TRANSACTIONS_TABLE, txBuffer, TRANSACTIONS_SCHEMA, RUN_ID, w);
       txInserted += r.inserted;
-      txUpdated += r.updated;
+      txSkipped += r.skipped;
+      txReorgSuspects += r.reorgSuspects;
       txBuffer = [];
     }
   };
@@ -359,8 +363,9 @@ function makeSink(p: PreparedCapture) {
         captureId, runId: RUN_ID,
         sourceKind: chunk.sourceKind, sourceId: chunk.sourceId,
         // Provisional. The final grade is decided once the whole range is known, because a grade
-        // is a property of the capture and not of one chunk, and it is rewritten onto the rows by
-        // the MERGE if a later chunk lowers it.
+        // is a property of the capture and not of one chunk, and `setCaptureAssurance` writes it
+        // onto the rows this capture inserted once the range is settled. The insert-only MERGE
+        // never rewrites a stored row's grade.
         assurance: "C" as const,
         headAtCapture: chunk.archiveHeight,
         ingestedAt,
@@ -401,7 +406,7 @@ function makeSink(p: PreparedCapture) {
       const failed = baseCoverage(target, captureId, fromBlock, toBlock, startedAt);
       failed.status = "incomplete";
       failed.rowsInserted = inserted;
-      failed.rowsUpdated = updated;
+      failed.rowsUpdated = 0;
       failed.rowsMerged = distinctOffered;
       failed.sourceKind = readerFor(network).kind === "index" ? "index" : "rpc";
       failed.sourceId = readerFor(network).id;
@@ -516,8 +521,9 @@ function makeSink(p: PreparedCapture) {
       const notes = [...fetch.errors, ...unconfirmed];
       if (reorgSuspects > 0) {
         notes.push(
-          `REORG_APPLIED: ${reorgSuspects} row(s) changed block_hash under an existing key and were ` +
-          `rewritten whole, including block_number, block_hash, block_timestamp and provenance`
+          `REORG_SUSPECTED: ${reorgSuspects} row(s) already stored under a key the chain now reports ` +
+          `in a different block. The save is insert-only, so they were kept as stored, with the ` +
+          `block_number, block_hash and block_timestamp they were first written with`
         );
       }
       if (missingTx > 0) {
@@ -544,9 +550,11 @@ function makeSink(p: PreparedCapture) {
       row.chunksPlanned = fetch.chunksPlanned;
       row.chunksOk = fetch.chunksOk;
       row.skippedRanges = JSON.stringify(fetch.skipped);
+      // rows_merged is every distinct row offered to the save; the ones not inserted were already
+      // present and skipped. rows_updated stays in the table and is always 0 now.
       row.rowsMerged = distinctOffered;
       row.rowsInserted = inserted;
-      row.rowsUpdated = updated;
+      row.rowsUpdated = 0;
       row.logsSeen = fetch.logsSeen;
       row.sourceKind = fetch.sourceKind;
       row.sourceId = fetch.sourceId;
@@ -570,8 +578,8 @@ function makeSink(p: PreparedCapture) {
       txRow.chunksOk = fetch.chunksOk;
       txRow.skippedRanges = JSON.stringify(fetch.skipped);
       txRow.rowsInserted = txInserted;
-      txRow.rowsUpdated = txUpdated;
-      txRow.rowsMerged = txInserted + txUpdated;
+      txRow.rowsUpdated = 0;
+      txRow.rowsMerged = txInserted + txSkipped;
       txRow.logsSeen = fetch.logsSeen;
       txRow.sourceKind = fetch.sourceKind;
       txRow.sourceId = fetch.sourceId;
@@ -579,10 +587,24 @@ function makeSink(p: PreparedCapture) {
       txRow.assurance = assurance;
       txRow.headAtCapture = fetch.headAtCapture;
       txRow.completedAt = nowIso();
-      txRow.errorMessage = missingTx > 0
-        ? `MISSING_TRANSACTIONS: ${missingTx} transaction(s) pointed at by a captured log were not ` +
+      const txNotes: string[] = [];
+      if (missingTx > 0) {
+        txNotes.push(
+          `MISSING_TRANSACTIONS: ${missingTx} transaction(s) pointed at by a captured log were not ` +
           `returned by the reader, so this range is NOT complete for the transaction grain`
-        : "";
+        );
+      }
+      // Recorded here and not only on the RawLogs row: a transaction moved into another block
+      // usually brings its logs back under NEW keys, so the RawLogs reorg count sees nothing and
+      // this is the only row that can say the stored transaction kept stale block facts.
+      if (txReorgSuspects > 0) {
+        txNotes.push(
+          `REORG_SUSPECTED: ${txReorgSuspects} transaction(s) already stored under a hash the chain ` +
+          `now reports in a different block. The save is insert-only, so they were kept as stored, ` +
+          `with the block_number, block_hash and block_timestamp they were first written with`
+        );
+      }
+      txRow.errorMessage = txNotes.join(" | ").slice(0, 4000);
       await recordCoverage(txRow);
 
       if (status !== "complete") {
@@ -603,8 +625,8 @@ function makeSink(p: PreparedCapture) {
       }
 
       log.info(
-        `Done ${label}: ${inserted} log(s) inserted, ${updated} updated, ${txInserted} transaction(s) ` +
-        `inserted, ${fetch.chunksOk}/${fetch.chunksPlanned} chunks, assurance ${assurance}`,
+        `Done ${label}: ${inserted} log(s) inserted, ${skipped} already present, ${txInserted} ` +
+        `transaction(s) inserted, ${fetch.chunksOk}/${fetch.chunksPlanned} chunks, assurance ${assurance}`,
         { capture: captureId }
       );
 
@@ -616,18 +638,18 @@ function makeSink(p: PreparedCapture) {
           `${label} ${fromBlock}..${toBlock} complete at assurance ${assurance}`,
           {
             chainId: target.chainId, address: target.address, fromBlock, toBlock,
-            rows: inserted + updated,
+            rows: inserted + skipped,
           },
         ),
         unit(
           txStatus === "complete" ? "completed" : "incomplete", TRANSACTIONS_TABLE,
           txStatus === "complete"
-            ? `${label} ${fromBlock}..${toBlock}: ${txInserted + txUpdated} transaction(s) merged`
+            ? `${label} ${fromBlock}..${toBlock}: ${txInserted + txSkipped} transaction(s) merged`
             : `${label} ${fromBlock}..${toBlock}: ${missingTx} transaction(s) pointed at by a captured ` +
               `log were not returned by the reader, so the transaction grain is incomplete`,
           {
             chainId: target.chainId, address: target.address, fromBlock, toBlock,
-            rows: txInserted + txUpdated,
+            rows: txInserted + txSkipped,
           },
         ),
       ];
