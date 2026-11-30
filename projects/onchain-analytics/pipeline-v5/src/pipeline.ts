@@ -18,12 +18,13 @@
  * MAX(block_number) + 1 and never looked at that block again. Buffers now flush on a block
  * boundary, so a write never splits a block in the first place.
  *
- * THE HOLE THE WATERMARK CANNOT SEE, which is the one this rewrite closes. A failed chunk is
- * recorded and the loop CONTINUES; later chunks are written during the fetch; the throw comes
+ * THE HOLE THE WATERMARK CANNOT SEE, which is the one this rewrite closes. A failed chunk was
+ * recorded and the loop CONTINUED; later chunks were written during the fetch; the throw came
  * after those writes; and the next run resumed from MAX(block_number), which is above the gap.
  * Measured on a seeded example: a hole at 200 to 299 between two clean captures gives a watermark
  * of 301 and a coverage frontier of 199. So resume is now computed from IngestionCoverage, which
- * can represent a hole, and never from the data. See coverage.ts.
+ * can represent a hole, and never from the data. See coverage.ts. The readers now also STOP at
+ * the first failed chunk, so nothing after a failure is written at all (hypersync.ts, reader.ts).
  *
  * AND ONE RULE UNDERNEATH ALL OF IT: a chunk that returns nothing is a NEGATIVE, not a result. An
  * identical repeated log query on this project's endpoints returned zero seven times in ten one

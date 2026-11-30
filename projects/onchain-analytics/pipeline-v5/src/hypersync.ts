@@ -27,6 +27,7 @@ import { CONFIG } from "./config.js";
 import { log } from "./log.js";
 import { getWorkerRunner } from "./adapters.js";
 import { normaliseChunk } from "./normalise.js";
+import { skipChunksAfterFailure } from "./batch.js";
 import type { NetworkConfig, ChunkResult, FetchResult, RollbackGuard } from "./types.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -216,6 +217,10 @@ async function collectChunk(
  * The returned FetchResult reports its own completeness. `complete` is false when any chunk
  * failed, and the caller must then treat the row set as a floor rather than a population. A run
  * that advances a watermark on an incomplete fetch is the omission defect, restated.
+ *
+ * The read STOPS at the first chunk that fails: no later chunk is requested or handed to
+ * `onChunk`, so nothing after a failure is written, and every chunk not read is listed in
+ * `skipped`.
  */
 export async function fetchRange(
   network: NetworkConfig,
@@ -249,7 +254,8 @@ export async function fetchRange(
 
   const deadline = Date.now() + CONFIG.HS_RANGE_DEADLINE_MS;
 
-  for (const c of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
     if (Date.now() > deadline) {
       result.skipped.push([c.from, c.to]);
       result.errors.push(
@@ -263,6 +269,17 @@ export async function fetchRange(
       result.skipped.push([c.from, c.to]);
       result.errors.push(`chunk ${c.from}..${c.to}: ${chunk.attempts.join(" | ")}`);
       log.error(`Chunk FAILED ${c.from}..${c.to}`, { network: network.name, attempts: chunk.attempts });
+      // Stop here. Reading on would write later blocks above an unread gap, and a failed import
+      // must not go on to import what comes after it. See skipChunksAfterFailure for why the
+      // chunks not read are still listed.
+      const rest = chunks.slice(i + 1);
+      skipChunksAfterFailure(result, c, rest);
+      if (rest.length > 0) {
+        log.error(`Stopped reading ${network.name} at the first failed chunk; ${rest.length} later chunk(s) not read`, {
+          failed: `${c.from}..${c.to}`, notRead: `${rest[0].from}..${rest[rest.length - 1].to}`,
+        });
+      }
+      break;
     } else {
       result.chunksOk += 1;
       result.logsSeen += chunk.logs.length;
