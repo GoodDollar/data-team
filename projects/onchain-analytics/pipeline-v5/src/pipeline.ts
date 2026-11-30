@@ -306,6 +306,7 @@ function makeSink(p: PreparedCapture) {
   let reorgSuspects = 0;
   let txInserted = 0;
   let txSkipped = 0;
+  let txReorgSuspects = 0;
   let missingTx = 0;
   let logsSeen = 0;
   const emptyChunks: [number, number][] = [];
@@ -343,6 +344,7 @@ function makeSink(p: PreparedCapture) {
       const r = await stageAndMerge(TRANSACTIONS_TABLE, txBuffer, TRANSACTIONS_SCHEMA, RUN_ID, w);
       txInserted += r.inserted;
       txSkipped += r.skipped;
+      txReorgSuspects += r.reorgSuspects;
       txBuffer = [];
     }
   };
@@ -585,10 +587,24 @@ function makeSink(p: PreparedCapture) {
       txRow.assurance = assurance;
       txRow.headAtCapture = fetch.headAtCapture;
       txRow.completedAt = nowIso();
-      txRow.errorMessage = missingTx > 0
-        ? `MISSING_TRANSACTIONS: ${missingTx} transaction(s) pointed at by a captured log were not ` +
+      const txNotes: string[] = [];
+      if (missingTx > 0) {
+        txNotes.push(
+          `MISSING_TRANSACTIONS: ${missingTx} transaction(s) pointed at by a captured log were not ` +
           `returned by the reader, so this range is NOT complete for the transaction grain`
-        : "";
+        );
+      }
+      // Recorded here and not only on the RawLogs row: a transaction moved into another block
+      // usually brings its logs back under NEW keys, so the RawLogs reorg count sees nothing and
+      // this is the only row that can say the stored transaction kept stale block facts.
+      if (txReorgSuspects > 0) {
+        txNotes.push(
+          `REORG_SUSPECTED: ${txReorgSuspects} transaction(s) already stored under a hash the chain ` +
+          `now reports in a different block. The save is insert-only, so they were kept as stored, ` +
+          `with the block_number, block_hash and block_timestamp they were first written with`
+        );
+      }
+      txRow.errorMessage = txNotes.join(" | ").slice(0, 4000);
       await recordCoverage(txRow);
 
       if (status !== "complete") {
