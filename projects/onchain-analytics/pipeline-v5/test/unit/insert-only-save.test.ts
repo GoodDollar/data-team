@@ -249,3 +249,27 @@ describe("what insert-only costs, stated as behaviour", () => {
     expect(sim.statements.some((s) => s.kind === "update_assurance")).toBe(true);
   });
 });
+
+describe("a transaction already stored in another block is reported on its own coverage row", () => {
+  it("records the Transactions reorg suspect even when the logs came back under new keys", async () => {
+    // A reorganisation that moves a transaction into another block usually changes its logs'
+    // positions in the block, so the logs come back under NEW keys and the RawLogs check has
+    // nothing to compare. The transaction keeps its key (chain, hash), is skipped, and keeps its
+    // first block facts, so its own coverage row is the only place that can say so.
+    const H1 = hash32("tx-block-first");
+    const H2 = hash32("tx-block-after-reorg");
+    readerReturning((from, to) => chunkFor(from, to, H1));
+    await runPipeline(OPTS);
+    readerReturning((from, to) => {
+      const c = chunkFor(from, to, H2);
+      c.logs[0].logIndex = 5;
+      return c;
+    });
+    await runPipeline(OPTS);
+
+    expect(sim.rowsOf(TRANSACTIONS_TABLE)).toHaveLength(1);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE)[0].block_hash).toBe(H1);
+    const txCoverage = sim.rowsOf("IngestionCoverage").filter((r) => r.target_table === TRANSACTIONS_TABLE);
+    expect(String(txCoverage[1].error_message)).toContain("REORG_SUSPECTED: 1 transaction(s)");
+  });
+});
