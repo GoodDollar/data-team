@@ -845,15 +845,30 @@ export interface DuplicateReport {
  * same statement straight at the table is refused. Measured, including the view correctly finding
  * a duplicate seeded into a DIFFERENT partition from its twin, which is exactly how a
  * non-covering MERGE window creates one.
+ *
+ * WITH A WINDOW it answers the same question for that window only, and reads the TABLE rather than
+ * the view, because that question has a natural window and the guard accepts a literal partition
+ * filter. Only the key columns, block_number and block_timestamp are read. This is the form the
+ * duplicate check at the end of every save uses: the days a save wrote plus one day either side,
+ * never all history.
  */
-export async function duplicateReport(tableId: string, chainId: number): Promise<DuplicateReport> {
+export async function duplicateReport(
+  tableId: string,
+  chainId: number,
+  window?: MergeWindow
+): Promise<DuplicateReport> {
   const keyCols = MERGE_KEYS[tableId];
   if (!keyCols) throw new Error(`MERGE_KEY_UNKNOWN: no merge key is declared for ${tableId}`);
   const keyList = keyCols.join(", ");
 
+  const scope = window
+    ? `SELECT ${keyList}, block_number, block_timestamp FROM ${fullTableName(tableId)} T
+      WHERE ${windowPredicate("T", window)} AND T.chain_id = @chainId`
+    : `SELECT * FROM ${allHistory(tableId)} WHERE chain_id = @chainId`;
+
   const rows = await bqQuery(`
     WITH scoped AS (
-      SELECT * FROM ${allHistory(tableId)} WHERE chain_id = @chainId
+      ${scope}
     ),
     keyed AS (
       SELECT block_number, block_timestamp,
