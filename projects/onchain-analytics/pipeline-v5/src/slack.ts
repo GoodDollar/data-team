@@ -55,6 +55,38 @@ export async function alertFailure(
   });
 }
 
+/**
+ * A duplicate key found by the check at the end of a save. Sent on its own, as well as failing the
+ * run, because the general failure alert carries only the first few problems and a duplicate must
+ * not be buried under them.
+ */
+export async function alertDuplicateKeys(
+  runId: string,
+  tableId: string,
+  network: string,
+  phantomRows: number,
+  detail: string
+): Promise<void> {
+  await postToSlack({
+    text: `:rotating_light: Duplicate keys: ${tableId}/${network} holds ${phantomRows} extra row(s)`,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: [
+            `:rotating_light: *Duplicate keys found after a save*`,
+            `*Table:* ${tableId} | *Network:* ${network} | *Run:* ${runId}`,
+            `*Extra rows:* ${phantomRows}`,
+            `*Detail:* ${detail.slice(0, 1500)}`,
+            `*Fix:* \`dedup --dry-run\`, then \`dedup\``,
+          ].join("\n"),
+        },
+      },
+    ],
+  });
+}
+
 export async function alertStaleness(
   tableId: string,
   network: string,

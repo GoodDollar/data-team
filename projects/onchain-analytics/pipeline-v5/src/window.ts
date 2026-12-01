@@ -115,6 +115,51 @@ export function windowForRows(
   };
 }
 
+/** The UTC day a row's block_timestamp falls on, as `YYYY-MM-DD`. Throws on a missing or bad value. */
+export function utcDayOf(row: Record<string, any>): string {
+  const t = Date.parse(row.block_timestamp);
+  if (row.block_timestamp === null || row.block_timestamp === undefined || Number.isNaN(t)) {
+    throw new Error(`L0_9: block_timestamp ${row.block_timestamp} cannot be placed on a day`);
+  }
+  return new Date(t).toISOString().slice(0, 10);
+}
+
+/**
+ * One window per run of consecutive days, each padded whole days either side: the scope of the
+ * duplicate check at the end of a save, which is the days written plus a day either side.
+ *
+ * Split at a gap rather than spanning it, because a repair can write a day in 2024 and a day in
+ * 2026, and one window across both would read every month between them. Consecutive days are kept
+ * together, so a daily run or a backfill over a contiguous range is one statement.
+ *
+ * DAYS WHOSE PADDED WINDOWS WOULD OVERLAP OR TOUCH ARE KEPT TOGETHER TOO. Two windows that overlap
+ * count a duplicate in the overlap twice, and two that touch miss a pair whose copies sit either
+ * side of the shared edge, which is exactly a log that moved across midnight. With one day of
+ * padding that means days up to three apart share a window; the days between them are each within
+ * a day of a written day, so the scope is unchanged.
+ */
+export function windowsForDays(days: Iterable<string>, paddingDays = DEFAULT_PADDING_DAYS): MergeWindow[] {
+  const sorted = [...new Set(days)].sort();
+  const dayMs = 86_400_000;
+  const joinWithin = (1 + 2 * paddingDays) * dayMs;
+  const runs: [string, string][] = [];
+  for (const d of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && Date.parse(d + "T00:00:00Z") - Date.parse(last[1] + "T00:00:00Z") <= joinWithin) last[1] = d;
+    else runs.push([d, d]);
+  }
+  return runs.map(([first, last]) => {
+    const lo = new Date(first + "T00:00:00Z");
+    const hi = new Date(last + "T00:00:00Z");
+    return {
+      fromTs: sqlTs(dayStartUtc(lo, -paddingDays)),
+      toTs: sqlTs(dayStartUtc(hi, 1 + paddingDays)),
+      sourceMinTs: sqlTs(lo),
+      sourceMaxTs: sqlTs(dayStartUtc(hi, 1)),
+    };
+  });
+}
+
 /**
  * A window covering an explicit span, for a statement that deliberately rewrites history.
  *

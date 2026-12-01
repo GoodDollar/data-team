@@ -357,14 +357,26 @@ export class BigQuerySimulator implements BigQueryClientLike {
    * that changed the key would change what this counts.
    */
   private duplicateReport(sql: string, params: Record<string, any>): Record<string, any> {
-    const from = /FROM\s+(\S+)\s+WHERE\s+chain_id/i.exec(sql);
-    if (!from) throw new Error(`SIM_NO_TABLE_REF in duplicate report:\n${sql}`);
-    const table = BigQuerySimulator.baseName(from[1]);
     const keyCols = /PARTITION BY\s+([\w,\s]+?)\)/i.exec(sql)?.[1].split(",").map((c) => c.trim())
       ?? [];
     if (keyCols.length === 0) throw new Error(`SIM_NO_MERGE_KEY parsed from:\n${sql}`);
+    const onChain = (r: Record<string, any>) => Number(r.chain_id) === Number(params.chainId);
 
-    const scoped = this.rowsOf(table).filter((r) => Number(r.chain_id) === Number(params.chainId));
+    // Two forms. The windowed one reads the TABLE under alias T with a literal window, and only
+    // rows inside that window are counted, read out of the statement itself so a test that
+    // widened or narrowed the window would change what this counts. The other reads the
+    // all-history view with no window.
+    let scoped: Record<string, any>[];
+    const windowed = /FROM\s+(\S+)\s+T\s+WHERE/i.exec(sql);
+    if (windowed) {
+      const w = BigQuerySimulator.window(sql);
+      if (!w) throw new Error(`SIM_NO_WINDOW in windowed duplicate report:\n${sql}`);
+      scoped = this.rowsOf(BigQuerySimulator.baseName(windowed[1])).filter((r) => onChain(r) && this.inWindow(r, w));
+    } else {
+      const from = /FROM\s+(\S+)\s+WHERE\s+chain_id/i.exec(sql);
+      if (!from) throw new Error(`SIM_NO_TABLE_REF in duplicate report:\n${sql}`);
+      scoped = this.rowsOf(BigQuerySimulator.baseName(from[1])).filter(onChain);
+    }
     const key = (r: Record<string, any>) => keyCols.map((k) => String(r[k])).join("|");
     const copies = new Map<string, number>();
     for (const r of scoped) copies.set(key(r), (copies.get(key(r)) ?? 0) + 1);
