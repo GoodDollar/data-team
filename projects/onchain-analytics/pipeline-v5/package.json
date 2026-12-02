@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@envio-dev/hypersync-client": "^0.6.3",
-    "@google-cloud/bigquery": "^7.9.1",
+    "@google-cloud/bigquery": "^9.6.1",
     "csv-parse": "7.0.3",
     "dotenv": "^16.4.7",
     "viem": "^2.21.0"
