@@ -261,7 +261,8 @@ export class BigQuerySimulator implements BigQueryClientLike {
     // `storedLogKeys`: the key of every stored row of one chain inside a block range and a window.
     // The three filters are read from the statement and its parameters, so a statement that lost
     // one of them would return rows this does not.
-    if (/^\s*SELECT\s+tx_hash,\s*log_index\s+FROM\b/i.test(sql)) {
+    if (/^\s*SELECT\s+tx_hash\s+FROM\b/i.test(sql) || /^\s*SELECT\s+tx_hash,\s*log_index\s+FROM\b/i.test(sql)) {
+      const withLogIndex = /^\s*SELECT\s+tx_hash,\s*log_index\b/i.test(sql);
       this.statements.push({ kind: "select_stored_keys", sql, params: request.params });
       const p = (request.params ?? {}) as Record<string, any>;
       const table = /FROM\s+(\S+)\s+T\b/i.exec(sql)?.[1];
@@ -274,7 +275,7 @@ export class BigQuerySimulator implements BigQueryClientLike {
           Number(r.chain_id) === Number(p.chainId) &&
           Number(r.block_number) >= Number(p.from) && Number(r.block_number) <= Number(p.to) &&
           this.inWindow(r, w))
-        .map((r) => ({ tx_hash: r.tx_hash, log_index: r.log_index }))];
+        .map((r) => (withLogIndex ? { tx_hash: r.tx_hash, log_index: r.log_index } : { tx_hash: r.tx_hash }))];
     }
 
     if (/AS distinct_keys/i.test(sql) && /COUNT\(\*\) OVER \(PARTITION BY/i.test(sql)) {
