@@ -83,9 +83,10 @@ the row is left as stored.
 And one thing that is new rather than fixed: **the contracts keep their own ledgers, and now we
 ask them.** `getClaimerCount(day)` and `getClaimAmount(day)` on the UBIScheme, and `stats()` on
 the Invites contract, are public getters over live mappings. `verify` reconciles the warehouse
-against them per protocol day, to the raw unit. Every correctness argument this warehouse had
+against them per protocol day, to the raw unit, and every daily run ends by doing the same for
+the Celo UBIScheme's two most recent settled days. Every correctness argument this warehouse had
 before that compared the warehouse against itself. Two contracts out of 146 publish a ledger of
-this kind, so `verify` is the only external check available and it covers a small part of the
+this kind, so this is the only external check available and it covers a small part of the
 surface; `coverage` answers the same question for the rest.
 
 ---
@@ -166,7 +167,7 @@ npx tsx src/index.ts <mode> [options]
 | Mode | What it does | Writes |
 | - | - | - |
 | `plan` | Says exactly what a run would do and checks it against the budgets. Reads no chain | Nothing |
-| `daily` | Ingests from each contract's coverage frontier to the chain tip, minus the finality margin | `RawLogs`, `Transactions` |
+| `daily` | Ingests from each contract's coverage frontier to the chain tip, minus the finality margin, then checks the two most recent settled protocol days against the contract counters where one exists (Celo UBI) | `RawLogs`, `Transactions`, and a reconciliation record for the days checked |
 | `backfill` | Ingests a named range. `--from` and `--to` are both required | `RawLogs`, `Transactions` |
 | `verify` | Reconciles the warehouse against a contract's own ledger, per protocol day | Nothing except a reconciliation record |
 | `coverage` | Reports every block range not covered by a clean capture, and every contract with no capture at all | Nothing |
@@ -208,10 +209,13 @@ npx tsx src/index.ts coverage
 npx tsx src/index.ts verify
 ```
 
-`daily` is the incremental run. `coverage` says what the warehouse does and does not
-cover, which is the question an empty query result cannot answer on its own. `verify` is cheap
-relative to being wrong, and it is the only check here that consults something outside the
-warehouse. Pass `--chains` to each.
+`daily` is the incremental run, and it ends with the `verify` check for the two most recent
+settled protocol days on each chain it ingested cleanly, so on Celo there is nothing to run by
+hand after it. `coverage` says what the warehouse does and does not cover, which is the question
+an empty query result cannot answer on its own. The standalone `verify` stays for named days
+(`--days=...`, for example after a repair) and for the whole warehouse window; it is cheap
+relative to being wrong, and the contract counters are the only check here that consults
+something outside the warehouse. Pass `--chains` to each.
 
 ## Adding a contract
 
@@ -249,6 +253,9 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | `Finalized block unavailable for CELO` in a failed unit | No rpc url gave a usable answer to `eth_getBlockByNumber("finalized")`, so the chain was not read and nothing was written or claimed. An answer is unusable when the call fails, returns null, returns block 0 or an empty number, or is stale: more than `FINALIZED_MAX_LAG_SECONDS` behind the chain head (default 43,200, 12 hours; 43,200 blocks on Celo), because the lowest answer wins and one node stuck in the past would otherwise end every range before it starts. It is temporary: run the day again. If it repeats, check the three Celo rpc urls in `src/config.ts`; the error text names each url and what it returned or how far behind it was. `Chain tip unavailable for CELO` in the same place means the head could not be read first, so the finalized answers could not be judged |
 | `REORG SUSPECTED` in the log | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). Check the block on chain before trusting those rows' block number, hash and timestamp |
 | `RESCAN_FOUND_MISSING` in the log, and a Slack alert "Re-scan found N missing log(s)" | The previous-day re-scan found logs the first read had left out and inserted them under a capture id of the form `<run>:rescan:<chain>:<from>-<to>`. The run is not failed. Run `verify --days=...` for the day named in the alert, and look at the re-scan row in `IngestionCoverage` (`contract_address` empty, `source_kind` `rpc`), whose `error_message` gives the counts |
+| `COUNTER_CHECK_MISMATCH` in a failed unit, and a Slack alert "Contract counter check failed on CELO" | At the end of the run, a settled protocol day disagreed with the UBIScheme's own claimer count or claim amount. The alert has one line per day: the contract's count, the distinct and stored rows the warehouse holds, and the amount gap in raw units. `missing` days are repaired with `repair` (or `backfill` over the day's blocks), `duplicated` ones with `dedup --dry-run` then `dedup`; then run `verify --days=...` for the days named. The same days are checked again by the next run. Each compared day is stored in `OracleReconciliation` |
+| `COUNTER_CHECK_UNREADABLE` in a failed unit | The contract could not be asked, or a day could not be read: its endpoints did not agree or did not answer. The run exits 1 and nothing is known about those days. Check the state urls for the chain in `src/config.ts`, then run `verify --days=...` for the days, or let the next run check again |
+| `COUNTER_CHECK_FAILED` in a failed unit | An oracle was selected and nothing was compared (for example no frozen protocol day was left to check), or the check could not be set up; the text says which. The run exits 1 |
 | `RESCAN_FAILED` in a failed unit | The re-scan could not read, hydrate, compare or save, so the day has no second look. The first read's rows stand and the run exits 1. Fix the cause named in the error text (the Celo rpc urls in `src/config.ts` are the usual one). The day is **not re-scanned again automatically**: the next run re-scans its own yesterday only |
 
 ---
@@ -342,6 +349,20 @@ successful production canary.
   RPC calls, with no cap, so a day the first read got badly wrong makes a long re-scan. Its count of stored logs that no url returned includes other contracts'
   logs when a run is limited with `--addresses`. XDC, Fuse and Ethereum have no re-scan source configured
   (`readers.rescanSource` is `null`).
+- **The counter check compares what the warehouse holds, not what the run wrote.** It looks at the two most recent
+  protocol days that ended at least `COUNTER_CHECK_SETTLE_HOURS` (default 3) before the run started, which is longer than
+  the 97 minute read lag, so a day still being read is not judged. When this run's read of the UBIScheme ended earlier
+  than that (the finalized block can lag by up to 12 hours), the days are chosen from the timestamp of the block the read
+  ended at instead. Both days must be compared: a day the contract read leaves out (a state endpoint behind the chain)
+  fails the run as `COUNTER_CHECK_UNREADABLE`. A warehouse that has never held those two days (a
+  fresh sandbox, or a run that is more than a day behind) reports them `missing` and the run fails until they are read.
+  It runs only in a `daily` run with no `--from` and `--to`, and only for a chain whose capture, re-scan and duplicate
+  check left no failed, incomplete or refused unit, and that read the UBIScheme itself in this run (a run limited with
+  `--addresses` that leaves it out is not checked). A chain skipped for either reason is named in a warning with the
+  reason. Only the chain's daily counter is checked; XDC's invite statistics, which read all history, stay with the
+  standalone `verify`. A chain with no UBIScheme counter (Fuse, Ethereum) is logged and skipped. The check is built and
+  tested for Celo, and an XDC daily run that ingests cleanly would check the XDC UBIScheme the same way. If the
+  `OracleReconciliation` record cannot be written, the error is logged and the day verdicts still decide the run.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".

@@ -26,8 +26,9 @@ import { releaseScopedNetworks } from "./registry.js";
 import type { ReadOnlyOutcome } from "./outcome.js";
 import { log, RUN_ID } from "./log.js";
 import {
-  pinBlock, readDays, readPeriodStart, readCurrentDay, readInviteStats, dayOf,
+  pinBlock, readDays, readPeriodStart, readCurrentDay, readInviteStats, dayOf, dayWindow,
 } from "./oracle.js";
+import { windowForSeconds } from "./window.js";
 import { warehouseDailyTotals, recordReconciliation, getMaxBlockTimestamp, bqQuery, allHistory } from "./bq.js";
 import { keccak256, toHex } from "viem";
 import type { PipelineOpts } from "./types.js";
@@ -179,8 +180,15 @@ export async function reconcileDaily(
     network, oracle.address, wantedDays, block,
     (done, total) => log.info(`  oracle ${done}/${total} days`)
   );
+  // Named days are a window the caller supplied, so the warehouse is read under exactly those
+  // protocol days (first day's start to the day after the last day's start) and never through the
+  // all-history view, whose cost grows with every day stored. With no days named the span is the
+  // warehouse's own and has no natural window, so the view stays.
+  const window = span === null
+    ? windowForSeconds(dayWindow(firstDay, periodStart)[0], dayWindow(lastDay, periodStart)[1])
+    : undefined;
   const warehouse = await warehouseDailyTotals(
-    network.chainId, oracle.address, topic0, periodStart, oracle.amountWordIndex, firstDay, lastDay
+    network.chainId, oracle.address, topic0, periodStart, oracle.amountWordIndex, firstDay, lastDay, window
   );
 
   const verdicts: DayVerdict[] = [];
@@ -231,7 +239,11 @@ export async function reconcileDaily(
     clean: verdicts.length > 0 && exact === verdicts.length && oracleErrors.length === 0,
   };
 
-  await recordReconciliation(verdicts.map((v) => ({
+  // The verdicts are the finding; the ledger is their history. A ledger write that fails is logged
+  // and must not turn a real disagreement into "could not be read" on the way out, which a throw
+  // from here would, through the per-oracle catch in runVerify.
+  try {
+    await recordReconciliation(verdicts.map((v) => ({
     run_id: RUN_ID,
     chain_id: network.chainId,
     network: network.name,
@@ -248,6 +260,12 @@ export async function reconcileDaily(
     verdict: v.verdict,
     checked_at: new Date().toISOString(),
   })));
+  } catch (e: any) {
+    log.error(
+      `Could not append ${verdicts.length} day(s) for ${oracle.address} on ${network.name} to ` +
+      `OracleReconciliation: ${e?.message ?? e}. The verdicts still decide the check.`
+    );
+  }
 
   return result;
 }
@@ -357,6 +375,8 @@ export interface OracleCheck {
   unreadableUnits: number;
   outcome: "exact" | "discrepant" | "nothing_to_compare" | "unreadable";
   detail: string;
+  /** Each protocol day compared, for a daily ledger. A caller that has to name the bad days reads it. */
+  days?: DayVerdict[];
 }
 
 /**
@@ -430,6 +450,7 @@ function dailyCheck(oracle: OracleConfig, r: ReconcileResult): OracleCheck {
       `at block ${r.pinnedBlock}` +
       (discrepant > 0 ? `, ${discrepant} discrepant` : "") +
       (unreadable > 0 ? `, ${unreadable} the oracle could not be read for` : ""),
+    days: r.days,
   };
 }
 
@@ -511,7 +532,10 @@ function finish(report: VerificationReport): VerificationReport {
  *
  * The rule the type enforces, in one sentence: **a run is clean only when it compared something.**
  */
-export async function runVerify(opts: PipelineOpts): Promise<VerificationReport> {
+export async function runVerify(
+  opts: PipelineOpts,
+  only: (oracle: OracleConfig) => boolean = () => true
+): Promise<VerificationReport> {
   const report = emptyReport();
   const selected = releaseScopedNetworks(selectedNetworks(opts.chains));
   report.chainsSelected = selected.map((n) => n.name);
@@ -519,7 +543,9 @@ export async function runVerify(opts: PipelineOpts): Promise<VerificationReport>
   // DECIDED-4, the scope leak Unit 1 named: this used to read `oraclesFor(selectedNetworks(...))`
   // with no release-scope filter. It was inert only while ORACLES held XDC entries alone, and
   // this unit adds Celo, which is exactly the change that would have made it bite.
-  const oracles = oraclesFor(selected);
+  // `only` narrows the oracles: the daily counter check asks for one chain's daily counter and
+  // nothing else, so a chain's other oracles (XDC's invite stats read all history) stay out of it.
+  const oracles = oraclesFor(selected).filter(only);
   report.oraclesSelected = oracles.length;
   report.chainsWithNoOracle = selected
     .filter((n) => !oracles.some((o) => o.network.chainId === n.chainId))
@@ -609,6 +635,9 @@ async function checkOracle(oracle: OracleConfig, opts: PipelineOpts, report: Ver
     report.checks.push(statsCheck(oracle, r));
   }
 
+  // A log line, and an all-history scan to produce it. With days named the caller is a targeted
+  // check (the end of a daily run, or a re-check after a repair) and does not want that scan.
+  if (opts.days && opts.days.length > 0) return;
   const maxTs = await getMaxBlockTimestamp(RAW_LOGS_TABLE, oracle.network.chainId);
   if (maxTs) log.info(`  newest block_timestamp on chain ${oracle.network.chainId}: ${maxTs.toISOString()}`);
 }
