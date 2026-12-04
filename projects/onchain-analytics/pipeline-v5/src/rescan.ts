@@ -28,9 +28,14 @@
  * and says so with a failed unit, because a check that silently did not run reads exactly like a
  * clean one.
  *
- * ONE WRITER. The insert goes through the chain's writer (`makeChainWriter`), the same one the
- * capture uses, so the saved days are recorded for the chain's duplicate check, which runs after
- * this and therefore covers the rows written here.
+ * THE SAME SAVE CODE. The insert goes through a writer from `makeChainWriter`, the code the capture
+ * saves with (its own instance, under the re-scan's capture id). Every writer records the days it
+ * saved in the run's saved-days list, so the chain's duplicate check, which runs after this, covers
+ * the rows written here too.
+ *
+ * WHICH HEAD. The block search is bounded by the HIGHEST head the urls report, so one url lagging
+ * behind cannot end the day early; a url with no block above its own head answers null and the
+ * search moves to the next url. A url whose head is below the range is named in a warning.
  */
 
 import { CONFIG, RAW_LOGS_TABLE, TRANSACTIONS_TABLE } from "./config.js";
@@ -87,27 +92,31 @@ export function rescanPlanFor(outcomes: UnitOutcome[]): { captureEnd: number } |
 }
 
 /**
- * The chain head as the RPC urls report it: the LOWEST answer, because the head every url can
- * already serve is the only one all of them can answer about. A url that fails or answers something
- * that is not a block number is no answer. Throws when no url answers.
+ * The chain head as the RPC urls report it: the HIGHEST answer, used only as the upper bound of the
+ * block search. The lowest would let one lagging url end the search early and silently shorten the
+ * day; with the highest, a url that has no block above its own head answers null and the search's
+ * rotation moves past it (`callRotating`). Every url's own head is returned too, so a lagging one can
+ * be named. A url that fails or answers something that is not a block number is no answer. Throws
+ * when no url answers.
  */
-async function rpcHead(network: NetworkConfig): Promise<number> {
-  const heads: number[] = [];
+async function rpcHead(network: NetworkConfig): Promise<{ head: number; heads: { host: string; head: number }[] }> {
+  const heads: { host: string; head: number }[] = [];
   const errors: string[] = [];
   for (const url of network.readers.rpcUrls) {
+    const host = new URL(url).host;
     const r = await rpcCall(url, "eth_blockNumber", []);
     if (r.ok) {
       let n = Number.NaN;
       try { n = Number(BigInt(String(r.result))); } catch { /* counted as unusable below */ }
-      if (Number.isFinite(n)) heads.push(n);
-      else errors.push(`${new URL(url).host}: unusable head ${JSON.stringify(r.result).slice(0, 100)}`);
+      if (Number.isFinite(n)) heads.push({ host, head: n });
+      else errors.push(`${host}: unusable head ${JSON.stringify(r.result).slice(0, 100)}`);
     } else {
-      errors.push(`${new URL(url).host}: ${r.error}`);
+      errors.push(`${host}: ${r.error}`);
     }
     await sleep(CONFIG.RPC_PAUSE_MS);
   }
   if (heads.length === 0) throw new Error(`RPC head unavailable: ${errors.join(" | ")}`);
-  return Math.min(...heads);
+  return { head: Math.max(...heads.map((h) => h.head)), heads };
 }
 
 /**
@@ -172,8 +181,10 @@ export async function rescanPreviousDay(
   let chunksPlanned = 0;
   let chunksOk = 0;
   let skipped: [number, number][] = [];
+  let tail = "";
   let writer: ReturnType<typeof makeChainWriter> | null = null;
-  let recorded = false;
+  /** The grains whose coverage row was written, so a failure records only the ones still missing. */
+  const recorded = new Set<string>();
   const countsNow = (): SaveCounts | null => (writer && captureId ? writer.countsFor(captureId) : null);
 
   /** The two coverage rows, with this re-scan's own capture ids and no contract address. */
@@ -201,7 +212,8 @@ export async function rescanPreviousDay(
   };
 
   try {
-    head = await rpcHead(network);
+    const heads = await rpcHead(network);
+    head = heads.head;
     const from = await blockAtOrAfter(network, dayStart, head);
     const nextDayFrom = await blockAtOrAfter(network, dayStart + DAY_SECONDS, head);
     const to = Math.min(nextDayFrom - 1, captureEnd);
@@ -213,6 +225,21 @@ export async function rescanPreviousDay(
       return [];
     }
     range = { from, to };
+    // The capture stopped inside the day (a run started too early, or a chain far behind): the tail
+    // is not looked at again by this run, and the next run re-scans its own previous day. Said in the
+    // log and on the ledger row, so a partial second look never reads as a whole one.
+    tail = nextDayFrom - 1 > captureEnd
+      ? `; the capture reached only block ${captureEnd}, so the rest of ${day} after it is not re-scanned in this run`
+      : "";
+    if (tail) log.warn(`Re-scan of ${day} on ${network.name}${tail}`);
+    // A url whose own head is below the range cannot answer for the blocks above it; its empty answer
+    // there is a false zero, covered only by the other urls.
+    for (const h of heads.heads.filter((x) => x.head < to)) {
+      log.warn(
+        `Re-scan of ${day} on ${network.name}: ${h.host} reports head ${h.head}, below the range's last ` +
+        `block ${to}; only the other urls answer for the blocks above it`
+      );
+    }
     captureId = `${RUN_ID}:rescan:${network.chainId}:${from}-${to}`;
     log.info(`Re-scan of ${day} on ${network.name}: blocks ${from}..${to} from ${hostsOf(urls)}`, {
       captureId, captureEnd, head,
@@ -311,14 +338,31 @@ export async function rescanPreviousDay(
     }
 
     // ---------------------------------------------------------------------------- record
+    // "Inserted" is what the save reports, not what the compare predicted: a key stored under another
+    // block (outside the day's block range, inside the save window) is called missing by the compare
+    // and skipped by the insert-only save.
+    const inserted = countsNow()?.inserted ?? 0;
     const message =
       `RESCAN of ${day} blocks ${from}..${to}: rpc returned ${union.size} log(s), ${alreadyStored} already ` +
-      `stored, ${missing.length} missing and inserted, ${noUrlReturned} stored log(s) no url returned`;
-    recorded = true;
-    for (const row of coverageRows("complete", message)) await recordCoverage(row);
+      `stored, ${missing.length} missing, ${inserted} inserted, ${noUrlReturned} stored log(s) no url returned` +
+      tail;
+    // Each grain is marked only once its row is written, so a failure part way records the grain
+    // still missing a row and never writes a second, contradicting row for one already written.
+    for (const row of coverageRows("complete", message)) {
+      await recordCoverage(row);
+      recorded.add(row.targetTable);
+    }
 
-    if (missing.length === 0) {
-      log.info(message, { captureId });
+    if (inserted === 0) {
+      if (missing.length > 0) {
+        log.warn(
+          `${message}. The ${missing.length} log(s) the compare called missing were already stored ` +
+          `under another block, and the save skipped them`,
+          { captureId }
+        );
+      } else {
+        log.info(message, { captureId });
+      }
       return [];
     }
 
@@ -329,7 +373,7 @@ export async function rescanPreviousDay(
     }
     const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
     log.error(
-      `RESCAN_FOUND_MISSING: ${missing.length} log(s) on ${network.name} for ${day} were not stored by the ` +
+      `RESCAN_FOUND_MISSING: ${inserted} log(s) on ${network.name} for ${day} were not stored by the ` +
       `first read and have been inserted. ${message}`,
       { captureId, perContract: Object.fromEntries(sorted) },
     );
@@ -344,12 +388,16 @@ export async function rescanPreviousDay(
     const where = range ? `${range.from}..${range.to}` : "unknown";
     const detail = `RESCAN_FAILED: ${day} blocks ${where}: ${String(e?.message ?? e)}`;
     log.error(detail);
-    if (range && !recorded) {
-      // The range is known, so say it was looked at and not finished. A failure to record the
-      // failure is logged and never allowed to replace it. Not when the success rows were already
-      // being written: a second set under the same capture ids would contradict the first.
+    if (range) {
+      // The range is known, so say it was looked at and not finished, for every grain whose row is
+      // not written yet: rows may already be inserted, and every inserted row needs a coverage row
+      // naming its capture. A grain whose success row was written keeps it alone; a second row under
+      // the same capture id would contradict it. A failure to record the failure is logged and never
+      // allowed to replace it.
       try {
-        for (const row of coverageRows("incomplete", detail)) await recordCoverage(row);
+        for (const row of coverageRows("incomplete", detail)) {
+          if (!recorded.has(row.targetTable)) await recordCoverage(row);
+        }
       } catch (e2: any) {
         log.error(`Could not record the coverage rows for a failed re-scan: ${e2.message}`, { capture: captureId });
       }
