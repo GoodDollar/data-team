@@ -241,22 +241,28 @@ export async function alertReorgSuspected(
     ].filter((p): p is string => p !== null);
     return `${s.chain} ${s.contract}: ${parts.join(", ")}`;
   });
+  const foot = `The save is insert-only, so stored rows kept their first block facts; check those blocks on chain`;
+
+  // One message, as many sections as the lines need: Slack refuses a section over 3,000 characters,
+  // and a reorganisation across a chain's sixty contracts passes that in one. Slack also refuses a
+  // message of more than 50 blocks, so past that the last section says how many contracts it left out.
+  const MAX_SECTIONS = 50;
+  const sections: string[][] = [[headline, `Run ${runId}`]];
+  const size = (s: string[]) => s.reduce((n, l) => n + l.length + 1, 0);
+  let listed = 0;
+  for (const line of [...lines, foot]) {
+    const last = sections[sections.length - 1];
+    if (size(last) + line.length + 1 <= STOP_ALERT_LIMIT) { last.push(line); }
+    else if (sections.length < MAX_SECTIONS) { sections.push([line]); }
+    else {
+      last.push(`... and ${lines.length - listed} more contract(s); the run log lists them all`);
+      break;
+    }
+    if (line !== foot) listed += 1;
+  }
   await postToSlack({
     text: headline,
-    blocks: [
-      {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: [
-            headline,
-            `Run ${runId}`,
-            ...lines,
-            `The save is insert-only, so stored rows kept their first block facts; check those blocks on chain`,
-          ].join("\n"),
-        },
-      },
-    ],
+    blocks: sections.map((s) => ({ type: "section", text: { type: "mrkdwn", text: s.join("\n") } })),
   });
 }
 

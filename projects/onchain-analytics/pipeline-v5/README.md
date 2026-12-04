@@ -207,13 +207,14 @@ Only `daily` retries, and it retries the whole run. A failed attempt is sorted b
 
 | Category | Examples | What happens |
 | - | - | - |
-| temporary | `Finalized block unavailable`, `Chain tip unavailable`, `COUNTER_CHECK_UNREADABLE`, the re-scan's "highest head the rpc urls report ... below this run's capture end", HTTP 429 and 5xx, timeouts, `UNCORROBORATED`, HyperSync's own client errors (`http response status code 429` or `5xx`, `error sending request`, `execute http req`), `BAD_JSON` and `HS_BAD_JSON` (an answer that was not JSON), and a node that lags (`header not found`, `missing trie node`, `unknown block`) | The run waits and starts again |
-| persistent | `COUNTER_CHECK_MISMATCH`, `COUNTER_CHECK_FAILED`, `RESCAN_UNSUPPORTED`, `DUPLICATE_KEYS`, a refused budget, an unsupported or out-of-scope chain, `SAVE_FAILED` for a permission or schema reason | The run stops at once |
+| temporary | `Finalized block unavailable`, `Chain tip unavailable`, `COUNTER_CHECK_UNREADABLE`, the re-scan's "highest head the rpc urls report ... below this run's capture end", HTTP 429 and 5xx, timeouts, `UNCORROBORATED`, HyperSync's own client errors (`http response status code 429` or `5xx`, `error sending request`, `execute http req`), `BAD_JSON` and `HS_BAD_JSON` (an answer that was not JSON), and a node that lags (`header not found`, `missing trie node`, `unknown block`, a block or transaction that `returned null`) | The run waits and starts again |
+| persistent | `COUNTER_CHECK_MISMATCH`, `COUNTER_CHECK_FAILED`, `RESCAN_UNSUPPORTED`, `DUPLICATE_KEYS`, a refused budget, an unsupported or out-of-scope chain, `SAVE_FAILED` for a permission or schema reason, HyperSync refusing the API token (`http response status code 401` or `403`) | The run stops at once |
 | unclassified | Any text neither list matches (for example an `RPC_ERROR` that names none of the lag texts above, such as `execution reverted`) | The run stops at once, so a new kind of failure is seen by a person instead of being retried |
 
-`RESCAN_FAILED`, `SAVE_FAILED` and `COVERAGE_READ_FAILED` only wrap another error, so they take the
-category of the text inside them. A temporary problem beside a persistent or unclassified one is
-not retried. Three texts are decided by more than their own words:
+`RESCAN_FAILED`, `SAVE_FAILED`, `COVERAGE_READ_FAILED`, and the readers' `every endpoint failed` and
+`HYDRATION_FAILED`, only wrap another error, so they take the category of the text inside them (each
+url's answer, for the last two). A temporary problem beside a persistent or unclassified one is
+not retried. Four texts are decided by more than their own words:
 
 - A `Finalized block unavailable` or `Chain tip unavailable` refusal is always temporary, even when
   one of the urls named inside it answered `HTTP_401` or `HTTP_403`: the other urls may answer on
@@ -222,6 +223,10 @@ not retried. Three texts are decided by more than their own words:
   failed save leaves behind on an empty table. When the same attempt has a `SAVE_FAILED` on the same
   chain, the check takes the worst category of those save failures (so a temporary save failure is
   retried); with no `SAVE_FAILED` on its chain it stays unclassified and stops the run.
+- A contract whose range lies wholly after a failed chunk carries only `STOPPED_AT_FIRST_FAILURE`,
+  not the chunk's own error. It takes the worst category of the other problems on its chain that
+  were classified by their own text, which include the failed chunk's, so one timed-out chunk is
+  retried rather than stopped by the contracts after it. With none it stays unclassified.
 - An incomplete capture is classified by the cause the reader recorded. The rollback-guard note is
   not part of that cause, so a capture that stopped for an unknown reason with a guard held reads
   as "Cause: none recorded", which is unclassified. A capture whose status is `rollback_eligible` or
@@ -240,6 +245,9 @@ an attempt writes only what the earlier ones did not, and every attempt uses the
 time, so a retry that crosses midnight UTC still re-scans and checks the same days (`runStart` in the
 pipeline options). The schema check that `daily` used to make before the loop is now made at the start
 of each attempt only, so a warehouse error there is retried like any other temporary problem.
+A duplicate check that could not run is run again by the next attempt over the same days, even when
+that attempt saves nothing on them, so a check that never ran cannot end in a clean run. An incomplete
+capture's text carries the reader's whole cause, never cut, because the retry classifies it.
 
 Every attempt writes its own `PipelineRuns` row under the same `run_id`. Its `error_message` has one
 line per problem, with the full error text and no cut:
@@ -267,8 +275,10 @@ for them. Each error is cut at 600 characters, and the list ends with "... and k
 Two things belong to the run and are done once, after its last attempt and before that alert, and
 not once per attempt: the freshness check (one "Data freshness alert" at most), and the reorganisation
 warning (one "Reorganisation suspected" message, with the largest count any attempt saw for each
-contract, since every attempt reads the same stored rows). A `runPipeline` that is not part of a
-retry loop does both at its own end, as before.
+contract, since every attempt reads the same stored rows). The warning hears of every save as it
+returns, the re-scan's included and a capture's whose later save failed, and lists each contract on
+its own line, over as many sections of the one message as Slack's 3,000-character limit needs. A
+`runPipeline` that is not part of a retry loop does both at its own end, as before.
 
 ---
 

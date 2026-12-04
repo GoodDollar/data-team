@@ -57,10 +57,14 @@ export type FailureCategory = "temporary" | "persistent" | "unclassified";
  * `HTTP_401`/`HTTP_403` are an endpoint refusing our key. They are persistent on their own, but not
  * inside a chain-tip or finalized-block refusal (`TIP_OR_FINALIZED_REFUSAL`): there the other urls
  * may still answer later, and one bad key among three urls is not a reason to stop the run.
+ * `http response status code 401|403` is the HyperSync client's own wording for the same refusal (a
+ * wrong or expired API token), and it arrives inside texts the temporary list matches
+ * (`execute http req`, `HS_NO_RESULT`), so it has to be named here to win.
  */
 const PERSISTENT = new RegExp([
   "bytes billed", "maximumBytesBilled", "Access Denied", "accessDenied", "permission",
-  "does not have bigquery", "HTTP_401", "HTTP_403", "invalid_grant", "default credentials",
+  "does not have bigquery", "HTTP_401", "HTTP_403", "http response status code 40[13]",
+  "invalid_grant", "default credentials",
   "unauthenticated", "SCHEMA_MISMATCH", "MERGE_KEY", "L0_9", "STAGING_NOT_SEPARATE",
   "DUPLICATE_KEYS", "COUNTER_CHECK_MISMATCH", "COUNTER_CHECK_FAILED", "RESCAN_UNSUPPORTED",
   "refused_budget", "RUN_REFUSED",
@@ -79,16 +83,20 @@ const PERSISTENT = new RegExp([
  * HyperSync client itself reports for a rate limit, a server error or a dropped connection. `BAD_JSON`
  * (and `HS_BAD_JSON` with it) is a node or gateway that answered with something that was not JSON,
  * usually an error page. `header not found`, `missing trie node` and `unknown block` are a node that
- * has not reached, or has already pruned, the block asked for. An RPC_ERROR that names none of these
+ * has not reached, or has already pruned, the block asked for, and so is `returned null` (rpc.ts's
+ * words for a block or transaction a node does not have yet). An RPC_ERROR that names none of these
  * stays unclassified: a reverted call is a defect, not weather.
+ *
+ * `every endpoint failed` and `HYDRATION_FAILED` are NOT here. They are wrappers: each carries what
+ * every url answered, and that text decides (a timeout inside is temporary, a reverted call is not).
  */
 const TEMPORARY = new RegExp([
   "timeout", "timed out", "HS_TIMEOUT", "RPC_TIMEOUT", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED",
   "ENOTFOUND", "EAI_AGAIN", "socket hang up", "HTTP_429", "rate limit", "rateLimitExceeded",
   "HTTP_5\\d\\d", "backend error", "internal error", "unavailable", "RPC_FETCH",
-  "every endpoint failed", "SHORT_COLLECTION", "HS_NO_RESULT", "HS_SPAWN", "Chain tip unavailable",
+  "SHORT_COLLECTION", "HS_NO_RESULT", "HS_SPAWN", "Chain tip unavailable",
   "Finalized block unavailable", "INSUFFICIENT_AGREEMENT", "ENDPOINT_DISAGREEMENT",
-  "HYDRATION_FAILED", "RANGE_DEADLINE", "COUNTER_CHECK_UNREADABLE", "UNCORROBORATED",
+  "returned null", "RANGE_DEADLINE", "COUNTER_CHECK_UNREADABLE", "UNCORROBORATED",
   "unconfirmed_empty", "rollback_eligible", "REFUTED", "WRITE_LOCK_REFUSED",
   "highest head the rpc urls report",
   "http response status code (?:429|5\\d\\d)", "error sending request", "execute http req",
@@ -124,24 +132,45 @@ export function classifyUnit(u: UnitOutcome): FailureCategory {
  * of its own.
  */
 const EMPTY_CHECK = /DUPLICATE_CHECK_FAILED[\s\S]*it read no rows over days this save offered rows on/;
+/**
+ * The batched read's line for the blocks it never reached after a failed chunk (batch.ts). A contract
+ * whose range lies wholly after that chunk carries this line and not the chunk's own error.
+ */
+const STOPPED_READ = "STOPPED_AT_FIRST_FAILURE";
 const SEVERITY: Record<FailureCategory, number> = { temporary: 0, unclassified: 1, persistent: 2 };
 
 /**
- * Sort every problem of one attempt. Each is classified by its own text, except the duplicate check
- * that read no rows: when the same attempt has a SAVE_FAILED on the same chain, it takes the worst
- * category of those save failures, because a temporary save outage on an empty table makes the
- * check read nothing and a retry fixes both. With no SAVE_FAILED on its chain it stays unclassified.
+ * Sort every problem of one attempt. Each is classified by its own text, with two exceptions that
+ * carry no cause of their own and borrow it from the problem that caused them, on the same chain:
+ *
+ *   - the duplicate check that read no rows takes the worst category of that chain's SAVE_FAILED
+ *     problems, because a temporary save outage on an empty table makes the check read nothing and a
+ *     retry fixes both;
+ *   - a read left unread after a failed chunk takes the worst category of that chain's problems that
+ *     were classified by their own text, which include the failed chunk's (its contract's text carries
+ *     the chunk's error), so one timed-out chunk is retried and not stopped by the contracts after it.
+ *
+ * With nothing to borrow on its chain, each stays unclassified.
  */
 export function classifyProblems(problems: UnitOutcome[]): FailureCategory[] {
   const own = problems.map((p) => classifyUnit(p));
-  return problems.map((p, i) => {
-    if (own[i] !== "unclassified" || p.chainId === null || !EMPTY_CHECK.test(p.detail)) return own[i];
+  const worstOn = (chainId: number, from: (q: UnitOutcome, j: number) => boolean): FailureCategory | null => {
     let worst: FailureCategory | null = null;
     problems.forEach((q, j) => {
-      if (q.chainId !== p.chainId || !q.detail.includes("SAVE_FAILED")) return;
+      if (q.chainId !== chainId || !from(q, j)) return;
       if (worst === null || SEVERITY[own[j]] > SEVERITY[worst]) worst = own[j];
     });
-    return worst ?? own[i];
+    return worst;
+  };
+  return problems.map((p, i) => {
+    if (own[i] !== "unclassified" || p.chainId === null) return own[i];
+    if (EMPTY_CHECK.test(p.detail)) {
+      return worstOn(p.chainId, (q) => q.detail.includes("SAVE_FAILED")) ?? own[i];
+    }
+    if (p.detail.includes(STOPPED_READ)) {
+      return worstOn(p.chainId, (q, j) => own[j] !== "unclassified") ?? own[i];
+    }
+    return own[i];
   });
 }
 

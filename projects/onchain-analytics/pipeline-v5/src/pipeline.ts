@@ -82,7 +82,22 @@ function captureIdFor(target: CaptureTarget, fromBlock: number, toBlock: number)
  * at the end of each chain's save. Recorded BEFORE the MERGE, so a MERGE that throws after writing
  * is still checked. Per process, like `captureSeq`, and cleared when a run starts.
  */
-const savedDays = new Map<string, { tableId: string; chainId: number; network: string; days: Set<string> }>();
+type SavedDays = { tableId: string; chainId: number; network: string; days: Set<string> };
+const savedDays = new Map<string, SavedDays>();
+/**
+ * The days whose duplicate check could not run, kept across the attempts of one daily run. The next
+ * attempt checks them again even if it saves nothing on them: its own save may have nothing left to
+ * write (the coverage ledger moved past the range), and a check that never ran must not turn into a
+ * clean run. Cleared when a run's first attempt starts.
+ */
+const uncheckedDays = new Map<string, SavedDays>();
+
+function addDays(into: Map<string, SavedDays>, e: SavedDays): void {
+  const k = `${e.tableId}|${e.chainId}`;
+  const entry = into.get(k) ?? { tableId: e.tableId, chainId: e.chainId, network: e.network, days: new Set<string>() };
+  for (const d of e.days) entry.days.add(d);
+  into.set(k, entry);
+}
 
 /**
  * The contracts whose saves flagged a reorganisation suspect in this run: stored rows the chain now
@@ -99,11 +114,30 @@ const reorgSuspected = new Map<string, ReorgSuspect>();
  */
 const reorgSuspectedInRun = new Map<string, ReorgSuspect>();
 
+/**
+ * Add one save's reorganisation suspects for one contract to the run's warning. Called by the chain
+ * writer right after each table's save, so every save that flags a suspect is counted, whatever
+ * happens after it: a capture whose next save fails, and the re-scan, which saves under one capture
+ * id for several contracts. Within an attempt the counts add up; across attempts the run keeps the
+ * largest any attempt saw, because an attempt reads the same stored rows again.
+ */
+function noteReorgSuspects(chain: string, chainId: number, contract: string, logs: number, transactions: number): void {
+  if (logs === 0 && transactions === 0) return;
+  const key = `${chainId}|${contract}`;
+  const held = reorgSuspected.get(key) ?? { chain, contract, logs: 0, transactions: 0 };
+  held.logs += logs;
+  held.transactions += transactions;
+  reorgSuspected.set(key, held);
+  const kept = reorgSuspectedInRun.get(key);
+  reorgSuspectedInRun.set(key, {
+    chain, contract,
+    logs: Math.max(kept?.logs ?? 0, held.logs),
+    transactions: Math.max(kept?.transactions ?? 0, held.transactions),
+  });
+}
+
 function recordSavedDays(tableId: string, chainId: number, network: string, rows: Record<string, any>[]): void {
-  const k = `${tableId}|${chainId}`;
-  const entry = savedDays.get(k) ?? { tableId, chainId, network, days: new Set<string>() };
-  for (const r of rows) entry.days.add(utcDayOf(r));
-  savedDays.set(k, entry);
+  addDays(savedDays, { tableId, chainId, network, days: new Set(rows.map((r) => utcDayOf(r))) });
 }
 
 /**
@@ -136,6 +170,7 @@ export async function checkSavedDays(chainId?: number): Promise<UnitOutcome[]> {
     if (chainId !== undefined && entry.chainId !== chainId) continue;
     savedDays.delete(k);
     const { tableId, network } = entry;
+    let couldNotRun = false;
     for (const w of windowsForDays(entry.days, CONFIG.MERGE_PADDING_DAYS)) {
       const span = `${w.fromTs} to ${w.toTs}`;
       try {
@@ -173,9 +208,12 @@ export async function checkSavedDays(chainId?: number): Promise<UnitOutcome[]> {
       } catch (e: any) {
         const detail = `DUPLICATE_CHECK_FAILED: the duplicate check on ${tableId} on ${network} over ${span} could not run: ${e.message}`;
         log.error(detail);
+        couldNotRun = true;
         outcomes.push(unit("failed", tableId, detail, { chainId: entry.chainId, step: "duplicate_check", source: "bigquery" }));
       }
     }
+    // The whole entry, not only the failed window: a few more days checked is cheap, a day missed is not.
+    if (couldNotRun) addDays(uncheckedDays, entry);
   }
   return outcomes;
 }
@@ -522,7 +560,7 @@ interface CaptureVerdict {
  * Exported because the previous-day re-scan saves through the same writer.
  */
 export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogKeys?: boolean } = {}) {
-  interface Offer { captureId: string; logs: Record<string, any>[]; txs: Record<string, any>[] }
+  interface Offer { captureId: string; contract: string; logs: Record<string, any>[]; txs: Record<string, any>[] }
   let offers: Offer[] = [];
   let logRows = 0;
   // The RawLogs keys the saves inserted, kept only on request: the re-scan reports per contract
@@ -552,6 +590,33 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
   };
 
   /**
+   * Hand one table's reorganisation suspects to the run's warning, per contract, as soon as that
+   * table's save returns: a later save that throws must not lose them. Attributed by offer, not by
+   * capture id, because the re-scan offers several contracts' rows under one capture id. A key two
+   * contracts offered (a shared transaction) counts for each, as on the coverage rows.
+   */
+  const noteSuspects = (
+    tableId: string, rowsOf: (o: Offer) => Record<string, any>[], batch: Offer[], reorgKeys: ReadonlySet<string>,
+  ) => {
+    if (reorgKeys.size === 0) return;
+    const byContract = new Map<string, Set<string>>();
+    for (const o of batch) {
+      const keys = byContract.get(o.contract) ?? new Set<string>();
+      for (const r of rowsOf(o)) {
+        const k = mergeKeyOf(tableId, r);
+        if (reorgKeys.has(k)) keys.add(k);
+      }
+      byContract.set(o.contract, keys);
+    }
+    for (const [contract, keys] of byContract) {
+      noteReorgSuspects(
+        network.name, network.chainId, contract,
+        tableId === RAW_LOGS_TABLE ? keys.size : 0, tableId === RAW_LOGS_TABLE ? 0 : keys.size,
+      );
+    }
+  };
+
+  /**
    * The aggregate stays the truth: the table's matched count after the MERGE minus before. A gap
    * between it and what the keys say was inserted has two causes: another writer touched the same
    * keys in between, or the window already held a key twice (the count before is of distinct
@@ -573,10 +638,10 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
   };
 
   return {
-    /** Take one capture's rows for one chunk. Nothing is written until `save`. */
-    offer(captureId: string, logs: Record<string, any>[], txs: Record<string, any>[]): void {
+    /** Take one contract's rows for one chunk, under its capture id. Nothing is written until `save`. */
+    offer(captureId: string, logs: Record<string, any>[], txs: Record<string, any>[], contract: string): void {
       if (logs.length === 0 && txs.length === 0) return;
-      offers.push({ captureId, logs, txs });
+      offers.push({ captureId, contract, logs, txs });
       logRows += logs.length;
     },
 
@@ -612,6 +677,7 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
           written = widen(written, w);
           recordSavedDays(RAW_LOGS_TABLE, network.chainId, network.name, logs);
           const r = await stageAndMerge(RAW_LOGS_TABLE, logs, RAW_LOGS_SCHEMA, RUN_ID, w);
+          noteSuspects(RAW_LOGS_TABLE, (o) => o.logs, batch, r.reorgKeys);
           checkAggregate(RAW_LOGS_TABLE, r);
           for (const [captureId, keys] of logKeys) {
             const c = countsFor(captureId);
@@ -644,6 +710,7 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
           written = widen(written, w);
           recordSavedDays(TRANSACTIONS_TABLE, network.chainId, network.name, txs);
           const r = await stageAndMerge(TRANSACTIONS_TABLE, txs, TRANSACTIONS_SCHEMA, RUN_ID, w);
+          noteSuspects(TRANSACTIONS_TABLE, (o) => o.txs, batch, r.reorgKeys);
           checkAggregate(TRANSACTIONS_TABLE, r);
           for (const [captureId, keys] of txKeys) {
             const c = countsFor(captureId);
@@ -844,21 +911,10 @@ function makeSink(p: PreparedCapture) {
       } = v;
       const { inserted, skipped, distinctOffered, reorgSuspects, txInserted, txSkipped, txReorgSuspects } = counts;
 
+      // The run's one warning is fed by the writer itself (`noteReorgSuspects`), at every save, so a
+      // capture that fails after a save, and the re-scan's saves, are in it too. These counts go on
+      // this capture's coverage rows only.
       const notes = [...fetch.errors, ...unconfirmed];
-      if (reorgSuspects > 0 || txReorgSuspects > 0) {
-        // Kept for the one warning at the end of the run, listed per contract.
-        const key = `${network.chainId}|${target.address}`;
-        const held = reorgSuspected.get(key) ?? { chain: network.name, contract: target.address, logs: 0, transactions: 0 };
-        held.logs += reorgSuspects;
-        held.transactions += txReorgSuspects;
-        reorgSuspected.set(key, held);
-        const kept = reorgSuspectedInRun.get(key);
-        reorgSuspectedInRun.set(key, {
-          chain: held.chain, contract: held.contract,
-          logs: Math.max(kept?.logs ?? 0, held.logs),
-          transactions: Math.max(kept?.transactions ?? 0, held.transactions),
-        });
-      }
       if (reorgSuspects > 0) {
         notes.push(
           `REORG_SUSPECTED: ${reorgSuspects} row(s) already stored under a key the chain now reports ` +
@@ -951,7 +1007,9 @@ function makeSink(p: PreparedCapture) {
         // THE CAUSE IS IN THE TEXT. The reader's own error ("HS_TIMEOUT after 120000ms", "every
         // endpoint failed") used to stay on the coverage row only, so the unit said that chunks were
         // skipped and not why, and a retry could not tell a node that timed out from a defect. It is
-        // the same notes the coverage row carries, cut at 2,000 characters.
+        // the same notes the coverage row carries, WHOLE: the retry classifies this text, and a cut
+        // could drop a persistent cause (MISSING_TRANSACTIONS, a refused token) that comes after a
+        // long temporary one. The stop alert bounds what it shows; PipelineRuns keeps it all.
         //
         // The count below says "unconfirmed empty", with a space. It used to say "uncorroborated",
         // which is also a word the retry's temporary list matches, so every incomplete capture
@@ -963,7 +1021,7 @@ function makeSink(p: PreparedCapture) {
         // stopped for an unknown reason with a guard held would have read as temporary on the guard's
         // sentence alone. The count of guards is in the sentence above, and the note is on the coverage
         // row. A capture whose status really is rollback_eligible is temporary by that status.
-        const cause = notes.filter((n) => !n.startsWith("ROLLBACK_GUARD:")).join(" | ").slice(0, 2_000);
+        const cause = notes.filter((n) => !n.startsWith("ROLLBACK_GUARD:")).join(" | ");
         throw new IncompleteFetchError(
           `${label} ${fromBlock}..${toBlock} is ${status}: ${fetch.skipped.length} skipped chunk(s), ` +
           `${unconfirmed.length} unconfirmed empty range(s), ${rollbackHeld.length} rollback ` +
@@ -1093,7 +1151,7 @@ async function captureBatch(
       // block range, so the end of one is always a block boundary and a save never splits a block.
       for (const s of sinks) {
         const { logs, txs } = s.accept(projectChunk(chunk, s.member));
-        writer.offer(s.captureId, logs, txs);
+        writer.offer(s.captureId, logs, txs, s.member.address);
       }
       if (writer.size() >= CONFIG.CHUNK_SIZE_TARGET) await writer.save();
     });
@@ -1418,6 +1476,13 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   reorgSuspected.clear();
   // The first attempt of a run starts the run's reorganisation list; a later attempt adds to it.
   if ((opts.attempt ?? 1) === 1) reorgSuspectedInRun.clear();
+  // A later attempt starts with the days an earlier one could not check, so its chain's duplicate
+  // check covers them whether or not it saves on them; they come back if the check fails again.
+  if ((opts.attempt ?? 1) === 1) uncheckedDays.clear();
+  else {
+    for (const e of uncheckedDays.values()) addDays(savedDays, e);
+    uncheckedDays.clear();
+  }
 
   const summary = new RunSummary();
   const networks = selectedNetworks(opts.chains);

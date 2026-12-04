@@ -404,7 +404,7 @@ export async function rescanPreviousDay(
         if (mine.logs.length === 0) continue;
         const rows = rawLogRows(mine, ctx, eraIndexFor(t.chainId, t.address));
         offeredLogs.push(...rows);
-        writer.offer(captureId, rows, transactionRows(mine, ctx));
+        writer.offer(captureId, rows, transactionRows(mine, ctx), t.address);
       }
       await writer.save();
     }
