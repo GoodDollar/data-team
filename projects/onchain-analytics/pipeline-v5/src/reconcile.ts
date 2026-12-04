@@ -239,7 +239,11 @@ export async function reconcileDaily(
     clean: verdicts.length > 0 && exact === verdicts.length && oracleErrors.length === 0,
   };
 
-  await recordReconciliation(verdicts.map((v) => ({
+  // The verdicts are the finding; the ledger is their history. A ledger write that fails is logged
+  // and must not turn a real disagreement into "could not be read" on the way out, which a throw
+  // from here would, through the per-oracle catch in runVerify.
+  try {
+    await recordReconciliation(verdicts.map((v) => ({
     run_id: RUN_ID,
     chain_id: network.chainId,
     network: network.name,
@@ -256,6 +260,12 @@ export async function reconcileDaily(
     verdict: v.verdict,
     checked_at: new Date().toISOString(),
   })));
+  } catch (e: any) {
+    log.error(
+      `Could not append ${verdicts.length} day(s) for ${oracle.address} on ${network.name} to ` +
+      `OracleReconciliation: ${e?.message ?? e}. The verdicts still decide the check.`
+    );
+  }
 
   return result;
 }
@@ -522,7 +532,10 @@ function finish(report: VerificationReport): VerificationReport {
  *
  * The rule the type enforces, in one sentence: **a run is clean only when it compared something.**
  */
-export async function runVerify(opts: PipelineOpts): Promise<VerificationReport> {
+export async function runVerify(
+  opts: PipelineOpts,
+  only: (oracle: OracleConfig) => boolean = () => true
+): Promise<VerificationReport> {
   const report = emptyReport();
   const selected = releaseScopedNetworks(selectedNetworks(opts.chains));
   report.chainsSelected = selected.map((n) => n.name);
@@ -530,7 +543,9 @@ export async function runVerify(opts: PipelineOpts): Promise<VerificationReport>
   // DECIDED-4, the scope leak Unit 1 named: this used to read `oraclesFor(selectedNetworks(...))`
   // with no release-scope filter. It was inert only while ORACLES held XDC entries alone, and
   // this unit adds Celo, which is exactly the change that would have made it bite.
-  const oracles = oraclesFor(selected);
+  // `only` narrows the oracles: the daily counter check asks for one chain's daily counter and
+  // nothing else, so a chain's other oracles (XDC's invite stats read all history) stay out of it.
+  const oracles = oraclesFor(selected).filter(only);
   report.oraclesSelected = oracles.length;
   report.chainsWithNoOracle = selected
     .filter((n) => !oracles.some((o) => o.network.chainId === n.chainId))

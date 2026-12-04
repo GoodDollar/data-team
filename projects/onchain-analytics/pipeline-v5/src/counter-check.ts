@@ -18,6 +18,7 @@ import { CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE } from "./config.js";
 import type { OracleConfig } from "./config.js";
 import { dayOf } from "./oracle.js";
 import { runVerify } from "./reconcile.js";
+import { callRotating } from "./reader.js";
 import type { DayVerdict, OracleCheck, VerificationReport } from "./reconcile.js";
 import { unit } from "./outcome.js";
 import type { RunSummary, UnitOutcome } from "./outcome.js";
@@ -34,8 +35,13 @@ import type { NetworkConfig } from "./types.js";
  * head on Celo, so a day that ended inside the margin may not be fully read and would report
  * claims as missing.
  */
-export function counterCheckDays(oracle: OracleConfig, now: Date): number[] {
-  const cutoff = Math.floor(now.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600;
+export function counterCheckDays(oracle: OracleConfig, now: Date, readEndSeconds?: number): number[] {
+  // The earlier of the time margin and, when given, the timestamp of the block this run's read of
+  // the contract ended at: the finality guard accepts a finalized block up to 12 hours behind, so on
+  // a bad day the read can end long before "now minus the margin", and a day it did not reach would
+  // report its later claims missing.
+  const byTime = Math.floor(now.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600;
+  const cutoff = readEndSeconds === undefined ? byTime : Math.min(byTime, readEndSeconds);
   // The day containing the cutoff has not ended by the cutoff; the one before it has.
   const newest = dayOf(cutoff, oracle.periodStart) - 1;
   return [newest - 1, newest];
@@ -138,31 +144,84 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
 }
 
 /**
- * Check each given chain against its contract's counters, and return the units the run owes.
+ * Check the chains of a daily run against their contracts' daily counters, and return the units the
+ * run owes.
  *
- * `chains` are the chains the run ingested cleanly (`chainsIngestedCleanly`), and `runStartedAt` is
- * when the run began: the settle margin is counted from the start, because the daily read ended at
- * a head taken then, and a run that took hours must not pull in a day that read never reached.
- * One call to `runVerify` per chain, because the days are a chain's own (each contract's protocol
- * day opens at its own periodStart). A chain with no daily counter is logged and skipped.
+ * `networks` are the run's chains and `summary` what the run did with them. A chain is checked only
+ * when it was ingested cleanly (`chainsIngestedCleanly`) AND this run read its daily-counter contract
+ * itself with a completed RawLogs unit: a run limited with --addresses that left the contract out has
+ * not read the claims the counter counts, and would report them missing. A chain with a counter that
+ * is skipped says why in a warning, because a check that silently did not run reads like a clean one.
+ *
+ * `runStartedAt` is when the run began: the settle margin is counted from the start, because the
+ * daily read ended at a head taken then, and a run that took hours must not pull in a day that read
+ * never reached. One call to `runVerify` per chain, narrowed to that chain's daily counter alone, so a
+ * chain's other oracles (XDC's invite stats, which read all history) never run here.
  *
  * A mismatch is also sent as its own alert, after its unit exists, so a failed alert cannot lose
  * the finding.
  */
-export async function checkCountersAfterDaily(chains: NetworkConfig[], runStartedAt: Date): Promise<UnitOutcome[]> {
+export async function checkCountersAfterDaily(
+  networks: NetworkConfig[],
+  summary: RunSummary,
+  runStartedAt: Date
+): Promise<UnitOutcome[]> {
   const units: UnitOutcome[] = [];
 
-  for (const network of chains) {
+  for (const network of networks) {
     const oracle = ORACLES.find((o) => o.network.chainId === network.chainId && o.kind === "ubi_daily");
     if (!oracle) {
       log.info(`Counter check: no contract counter on ${network.name}, so nothing to compare`);
       continue;
     }
-    const days = counterCheckDays(oracle, runStartedAt);
+    if (chainsIngestedCleanly(summary, [network]).length === 0) {
+      const problem = summary.units.find((u) =>
+        u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
+      log.warn(
+        `Counter check skipped on ${network.name}: ` +
+        (problem
+          ? `the run left a ${problem.kind} unit on the chain (first: ${problem.detail.slice(0, 200)})`
+          : "the run completed no RawLogs read on the chain")
+      );
+      continue;
+    }
+    const readEnds = summary.units
+      .filter((u) =>
+        u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
+        (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
+      .map((u) => u.toBlock as number);
+    if (readEnds.length === 0) {
+      log.warn(
+        `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
+        `(a run limited with --addresses, or nothing left to fetch for it), so its claims were not read`
+      );
+      continue;
+    }
+    // Where this run's read of the contract ended, as a time: the block's own timestamp, never a
+    // block-rate conversion. Not knowing it means not knowing which days were read.
+    const readEnd = Math.max(...readEnds);
+    const endBlock = await callRotating(network.readers.rpcUrls, 0, "eth_getBlockByNumber", ["0x" + readEnd.toString(16), false]);
+    const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
+    if (!Number.isFinite(readEndSeconds)) {
+      const detail =
+        `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
+        `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
+      log.error(detail);
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      continue;
+    }
+    const days = counterCheckDays(oracle, runStartedAt, readEndSeconds);
+    if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
+      log.warn(
+        `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
+        `(${new Date(readEndSeconds * 1000).toISOString()}), earlier than the settle margin, so the days are ` +
+        `chosen from the read end: ${days.join(", ")}`
+      );
+    }
 
     let report: VerificationReport;
     try {
-      report = await runVerify({ mode: "verify", chains: [network.name], days });
+      report = await runVerify({ mode: "verify", chains: [network.name], days }, (o) => o === oracle);
     } catch (e: any) {
       const detail = `COUNTER_CHECK_FAILED: ${String(e?.message ?? e)}`;
       log.error(detail, { chain: network.name, days });
@@ -173,6 +232,20 @@ export async function checkCountersAfterDaily(chains: NetworkConfig[], runStarte
     }
 
     const owed = counterCheckUnits(report);
+    // Every requested day must have been compared. A lagging state endpoint can pin the contract
+    // while a requested day is still its current day, and the comparison then drops that day without
+    // an error; a clean report on the other day alone would pass a day nobody checked.
+    if (owed.length === 0) {
+      const compared = new Set(report.checks.flatMap((c) => (c.days ?? []).map((d) => d.day)));
+      const notCompared = days.filter((d) => !compared.has(d));
+      if (notCompared.length > 0) {
+        owed.push(unit("failed", RAW_LOGS_TABLE,
+          `COUNTER_CHECK_UNREADABLE: ${notCompared.map((d) => `day ${d}`).join(", ")} on ${network.name} not ` +
+          `compared: the contract read at the pinned block had not closed ${notCompared.length === 1 ? "it" : "them"} ` +
+          `(a state endpoint behind the chain). ${report.summary}`,
+          { chainId: network.chainId }));
+      }
+    }
     units.push(...owed);
     if (owed.length === 0) {
       log.info(`Counter check on ${network.name} over protocol days ${days.join(", ")}: ${report.summary}`);
