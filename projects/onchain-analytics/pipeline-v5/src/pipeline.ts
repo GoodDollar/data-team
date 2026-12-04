@@ -1148,27 +1148,38 @@ async function captureChain(
   // written and none is claimed, and nothing is read. Other chains carry on.
   let finalizedBlock: number | undefined;
   if (needsFinalizedBlock(network, opts)) {
-    const head = await getChainTip(network);
-    if (head === null) {
-      const reason = `Chain tip unavailable for ${network.name}. Refusing to read: the finalized block cannot be judged without a head`;
-      log.error(reason, { targets: targets.length });
+    // Each read can return nothing or throw (a worker error, a malformed answer). Either one refuses
+    // this chain with a failed unit per target. A throw must not leave this function: it would skip
+    // the run summary and every chain after this one, which the tip read inside `prepareTarget`
+    // never did because it sat under the per-target catch.
+    let refusal: string | null = null;
+    try {
+      const head = await getChainTip(network);
+      if (head === null) {
+        refusal = `Chain tip unavailable for ${network.name}. Refusing to read: the finalized block cannot be judged without a head`;
+      } else {
+        try {
+          const finalized = await getFinalizedBlock(network, head);
+          if (finalized.block === null) {
+            refusal = `Finalized block unavailable for ${network.name}: ${finalized.errors.join(" | ")}`;
+          } else {
+            finalizedBlock = finalized.block;
+          }
+        } catch (e: any) {
+          refusal = `Finalized block unavailable for ${network.name}: ${e.message}`;
+        }
+      }
+    } catch (e: any) {
+      refusal = `Chain tip unavailable for ${network.name}: ${e.message}`;
+    }
+    if (refusal !== null) {
+      log.error(`${refusal}. Refusing to read: a bound that cannot be known is not a bound.`, { targets: targets.length });
       return targets.map((t) => unit(
         "failed", RAW_LOGS_TABLE,
-        `${t.contractName} ${t.address} on ${network.name}: ${reason}`,
+        `${t.contractName} ${t.address} on ${network.name}: ${refusal}`,
         { chainId: t.chainId, address: t.address },
       ));
     }
-    const finalized = await getFinalizedBlock(network, head);
-    if (finalized.block === null) {
-      const reason = `Finalized block unavailable for ${network.name}: ${finalized.errors.join(" | ")}`;
-      log.error(`${reason}. Refusing to read: a bound that cannot be known is not a bound.`, { targets: targets.length });
-      return targets.map((t) => unit(
-        "failed", RAW_LOGS_TABLE,
-        `${t.contractName} ${t.address} on ${network.name}: ${reason}`,
-        { chainId: t.chainId, address: t.address },
-      ));
-    }
-    finalizedBlock = finalized.block;
   }
 
   for (const target of targets) {
