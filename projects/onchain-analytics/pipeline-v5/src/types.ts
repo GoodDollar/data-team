@@ -71,6 +71,13 @@ export interface ReaderCapability {
    * obtainable on the chain: without one, every capture is grade C by construction, permanently.
    */
   hasIndependentConfirmingReader: boolean;
+  /**
+   * The second source a daily run re-reads the previous UTC day from, to insert what the first read
+   * left out. null where no re-scan is designed for this chain yet. It must differ from the kind of
+   * the chain's primary reader ("hypersync" where `hypersyncUrl` is set, "rpc" otherwise): a source
+   * cannot be a second look at itself.
+   */
+  rescanSource: "rpc" | "hypersync" | null;
   /** What is known about the readers, with the measurement behind it. */
   notes: string;
 }

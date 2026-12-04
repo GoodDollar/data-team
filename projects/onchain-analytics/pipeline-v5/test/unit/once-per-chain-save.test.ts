@@ -24,7 +24,7 @@ import { loadChainCoverage } from "../../src/coverage.js";
 import { windowForRows } from "../../src/window.js";
 import { log, RUN_ID } from "../../src/log.js";
 import {
-  CONFIG, RAW_LOGS_TABLE, RAW_LOGS_SCHEMA, TRANSACTIONS_TABLE,
+  CONFIG, NETWORKS, RAW_LOGS_TABLE, RAW_LOGS_SCHEMA, TRANSACTIONS_TABLE,
 } from "../../src/config.js";
 import {
   setBigQueryClient, setReaderOverride, setRpcTransport, setWorkerRunner, resetAdapters,
@@ -68,8 +68,14 @@ const TS_ISO = new Date(TS * 1000).toISOString();
 let sim: BigQuerySimulator;
 let confirmBefore: boolean;
 let chunkTargetBefore: number;
+let rescanBefore: typeof NETWORKS.CELO.readers.rescanSource;
 
 beforeEach(() => {
+  // These tests are about how a chain saves. A daily run now also re-reads the previous day from
+  // Celo's rpc urls (previous-day-rescan.test.ts), which this file has no transport for, so the
+  // re-scan is switched off here.
+  rescanBefore = NETWORKS.CELO.readers.rescanSource;
+  NETWORKS.CELO.readers.rescanSource = null;
   sim = new BigQuerySimulator();
   sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, []);
   sim.defineTable(TRANSACTIONS_TABLE, TRANSACTIONS_COLUMNS, []);
@@ -80,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  NETWORKS.CELO.readers.rescanSource = rescanBefore;
   confirmation.hook = null;
   CONFIG.CONFIRM_EMPTY_CHUNKS = confirmBefore;
   CONFIG.CHUNK_SIZE_TARGET = chunkTargetBefore;

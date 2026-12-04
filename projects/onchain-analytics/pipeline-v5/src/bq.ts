@@ -34,7 +34,7 @@ import { join } from "path";
 import { randomUUID } from "crypto";
 import {
   CONFIG, fullTableName, stagingTableId, stagingTableName, MERGE_KEYS, ALL_HISTORY_VIEWS,
-  RAW_LOGS_TABLE,
+  RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
 } from "./config.js";
 import { log } from "./log.js";
 import { windowPredicate, windowForSpan, partitionsSpanned } from "./window.js";
@@ -235,6 +235,53 @@ export async function countRowsInRange(
     { chainId, from: fromBlock, to: toBlock }
   );
   return Number(rows[0]?.cnt ?? 0);
+}
+
+/**
+ * The keys of every RawLogs row stored for a chain over a block range, as `tx_hash|log_index`.
+ *
+ * What the previous-day re-scan compares the second source's logs against: a log whose key is not
+ * here is missing. TAKES A WINDOW for the reason `countRowsInRange` does, and reads the key columns
+ * only, so it bills like the other windowed reads: one monthly partition for a day. The window is
+ * the day plus a day either side, so a log stored under a timestamp that moved by a few seconds is
+ * still found. One statement per re-scan.
+ *
+ * Both sides build the key with `String()`, so an INT64 BigQuery hands back as a string matches the
+ * number the second source reports.
+ */
+export async function storedLogKeys(
+  chainId: number,
+  fromBlock: number,
+  toBlock: number,
+  window: MergeWindow
+): Promise<Set<string>> {
+  const rows = await bqQuery(
+    `SELECT tx_hash, log_index FROM ${fullTableName(RAW_LOGS_TABLE)} T
+     WHERE ${windowPredicate("T", window)} AND T.chain_id = @chainId
+       AND T.block_number BETWEEN @from AND @to`,
+    { chainId, from: fromBlock, to: toBlock }
+  );
+  return new Set(rows.map((r: any) => `${String(r.tx_hash)}|${String(r.log_index)}`));
+}
+
+/**
+ * The transaction hashes `Transactions` holds for one chain over a block range, read inside a
+ * literal window. The re-scan's second half of "what is stored": a log whose RawLogs row was saved
+ * while its transaction's save failed (RawLogs saves first) counts as missing until both are stored.
+ */
+export async function storedTxHashes(
+  chainId: number,
+  fromBlock: number,
+  toBlock: number,
+  window: MergeWindow
+): Promise<Set<string>> {
+  const rows = await bqQuery(
+    `SELECT tx_hash FROM ${fullTableName(TRANSACTIONS_TABLE)} T
+     WHERE ${windowPredicate("T", window)} AND T.chain_id = @chainId
+       AND T.block_number BETWEEN @from AND @to`,
+    { chainId, from: fromBlock, to: toBlock }
+  );
+  return new Set(rows.map((r: any) => String(r.tx_hash)));
 }
 
 /**
