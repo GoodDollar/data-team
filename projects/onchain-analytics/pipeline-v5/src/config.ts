@@ -142,6 +142,14 @@ export const CONFIG = {
   HS_RANGE_DEADLINE_MS: envInt("HS_RANGE_DEADLINE_MS", 90 * 60_000),
   /** AbortController deadline on every JSON-RPC call. */
   RPC_TIMEOUT_MS: envInt("RPC_TIMEOUT_MS", 30_000),
+  /**
+   * How far behind the chain head a reported finalized block may be before it is not believed.
+   * The daily read takes the LOWEST finalized answer, so one node reporting a very old block would
+   * pull the end of every range below its start and the run would read nothing without failing.
+   * Converted to blocks with the chain's `blocksPerDay`. 12 hours is far above Celo's normal lag
+   * (1,187 to 1,930 blocks, 20 to 32 minutes) and far below a node that is days behind.
+   */
+  FINALIZED_MAX_LAG_SECONDS: envInt("FINALIZED_MAX_LAG_SECONDS", 43_200),
 
   // B4. Inter-chunk pacing, applied on success as well as on failure. An unpaced wide scan
   // draws sustained 429s, which the client answers by retrying forever.
@@ -212,13 +220,16 @@ export const NETWORKS: Record<string, NetworkConfig> = {
     name: "CELO",
     chainId: 42220,
     finality: {
-      blocks: 1_930,
+      blocks: 5_790,
       publishesFinalizedTag: true,
       source:
         "A2 sampled the finalized tag 33 times over 116 minutes and found it 1,187 to 1,930 blocks " +
-        "behind head at 1.000 second per block, which is about 32 minutes. The UPPER bound is used " +
-        "because an underestimate ingests a block that can still be reorganised while an " +
-        "overestimate only delays it. The previous value here was 64, wrong by a factor of thirty, " +
+        "behind head at 1.000 second per block, which is about 32 minutes. The value used is three " +
+        "times that measured UPPER bound, 5,790 blocks or about 97 minutes, because an " +
+        "underestimate ingests a block that can still be reorganised while an overestimate only " +
+        "delays it, and the daily read has hours to spare. The daily read also stops at the " +
+        "finalized block the chain's rpc urls report when that is lower. The value was 1,930 " +
+        "(the measured bound itself) until Dec 4 and 64 before that, wrong by a factor of thirty, " +
         "and recorded no source.",
     },
     // Roughly 86,400 since the five-second to one-second block time change at block 31,056,500.
