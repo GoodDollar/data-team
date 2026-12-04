@@ -265,6 +265,13 @@ export async function rescanPreviousDay(
 
     // ------------------------------------------------------------------------------- read
     const addresses = targets.map((t) => t.address);
+    // A range below one block would never advance the loop below: the run would hang instead of failing.
+    if (!Number.isInteger(network.readers.rpcLogRange) || network.readers.rpcLogRange < 1) {
+      throw new Error(
+        `the chain's rpc log range is ${network.readers.rpcLogRange}, and it must be a whole number of at ` +
+        `least 1 block (CELO_RPC_LOG_RANGE and the like)`
+      );
+    }
     const subRanges: [number, number][] = [];
     for (let lo = from; lo <= to; lo += network.readers.rpcLogRange) {
       subRanges.push([lo, Math.min(lo + network.readers.rpcLogRange - 1, to)]);

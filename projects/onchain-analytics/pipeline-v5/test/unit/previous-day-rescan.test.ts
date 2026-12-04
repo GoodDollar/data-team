@@ -459,6 +459,24 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(rescanCoverage(RAW_LOGS_TABLE), "the range was never known, so no coverage is claimed").toHaveLength(0);
   });
 
+  it("5f. a log range below one block fails the re-scan instead of hanging the run", async () => {
+    const before = NETWORKS.CELO.readers.rpcLogRange;
+    NETWORKS.CELO.readers.rpcLogRange = 0;
+    try {
+      const { recorder } = arrange();
+
+      const result = await runPipeline(DAILY);
+
+      const failed = result.summary.units.filter((u) => u.kind === "failed");
+      expect(failed).toHaveLength(1);
+      expect(failed[0].detail).toContain("RESCAN_FAILED");
+      expect(failed[0].detail).toContain("rpc log range is 0");
+      expect(recorder.of("eth_getLogs")).toHaveLength(0);
+    } finally {
+      NETWORKS.CELO.readers.rpcLogRange = before;
+    }
+  });
+
   it("5d. logs inserted before a failed coverage write still get a coverage row", async () => {
     // The RawLogs row is written; the Transactions row fails. The Transactions grain must still get a
     // row (incomplete), and the RawLogs grain must not get a second, contradicting one.
