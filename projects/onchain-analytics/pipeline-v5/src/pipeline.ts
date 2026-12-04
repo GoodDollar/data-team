@@ -37,7 +37,7 @@ import {
   RAW_LOGS_SCHEMA, TRANSACTIONS_SCHEMA,
 } from "./config.js";
 import { log, RUN_ID } from "./log.js";
-import { fetchRange, getChainTip, readerFor, gradeCapture } from "./reader.js";
+import { fetchRange, getChainTip, getFinalizedBlock, readerFor, gradeCapture } from "./reader.js";
 import { confirmEmptyRange } from "./rpc.js";
 import { targetsFor, eraIndexFor, partitionByReleaseScope } from "./registry.js";
 import { rawLogRows, transactionRows, missingTransactionCount } from "./rawrow.js";
@@ -229,6 +229,17 @@ function resumesFromLedger(opts: PipelineOpts): boolean {
 }
 
 /**
+ * Whether a read that ends at the chain tip must also stop at the chain's finalized block: the chain
+ * publishes the tag and has RPC urls to ask. A run with an explicit --to never reads the tag, and
+ * neither does a chain that publishes none (Fuse), which keeps its stated time budget.
+ */
+function needsFinalizedBlock(network: NetworkConfig, opts: PipelineOpts): boolean {
+  return opts.toBlock === undefined
+    && network.finality.publishesFinalizedTag
+    && network.readers.rpcUrls.length > 0;
+}
+
+/**
  * Ingest one contract on one chain. Throws on an incomplete fetch rather than recording a
  * success, because a partial range recorded as a success is precisely how a gap becomes permanent.
  *
@@ -262,11 +273,16 @@ function resumesFromLedger(opts: PipelineOpts): boolean {
  * function never queries the ledger. There is no per-contract fallback: a caller that needs the
  * ledger and did not load it gets a throw, because a silent fallback is the 53 statements a day
  * this replaced.
+ *
+ * THE FINALIZED BLOCK IS HANDED IN THE SAME WAY. A read that ends at the tip also stops at the
+ * lowest finalized block the chain's rpc urls report, read once per chain by `captureChain`. There
+ * is no per-contract fallback here either: about fifty contracts would repeat the same three calls.
  */
 async function prepareTarget(
   target: CaptureTarget,
   opts: PipelineOpts,
-  captures?: CaptureInterval[]
+  captures?: CaptureInterval[],
+  finalizedBlock?: number
 ): Promise<{ sink: CaptureSink } | { outcomes: UnitOutcome[] }> {
   const { network } = target;
   const startedAt = nowIso();
@@ -295,6 +311,7 @@ async function prepareTarget(
   }
 
   let toBlock: number;
+  let finalizedApplied = false;
   if (opts.toBlock !== undefined) {
     toBlock = opts.toBlock;
   } else {
@@ -305,11 +322,27 @@ async function prepareTarget(
         `an unbounded range cannot be reported complete.`
       );
     }
-    // Stay behind the tip so a reorganisation cannot rewrite what was just written. The margin
-    // and its provenance are in config.ts; on the one chain that publishes no finality tag at
-    // all, the margin is a stated time budget rather than a measurement, and every row there
-    // carries confirmations_at_capture so a consumer can apply its own threshold instead.
-    toBlock = tip - network.finality.blocks;
+    // Stay behind the tip so a reorganisation cannot rewrite what was just written, and never
+    // read past the chain's own finalized block. The read stops at the lower of the two: the
+    // margin (three times the measured gap to the finalized block, provenance in config.ts) and
+    // the lowest finalized block the chain's rpc urls report, which is the chain's guarantee
+    // rather than our sample of it. On the one chain that publishes no finality tag at all, the
+    // margin is a stated time budget rather than a measurement, and every row there carries
+    // confirmations_at_capture so a consumer can apply its own threshold instead.
+    if (needsFinalizedBlock(network, opts) && finalizedBlock === undefined) {
+      throw new Error(
+        `FINALIZED_NOT_LOADED: ${label} reads to the chain tip in ${opts.mode} mode, and no finalized ` +
+        `block was handed in. It is read once per chain by the caller, never per contract.`
+      );
+    }
+    const byMargin = tip - network.finality.blocks;
+    toBlock = finalizedBlock === undefined ? byMargin : Math.min(byMargin, finalizedBlock);
+    finalizedApplied = finalizedBlock !== undefined && finalizedBlock < byMargin;
+    log.info(
+      `Read bound for ${label}: tip ${tip}, margin ${network.finality.blocks}, ` +
+      `finalized ${finalizedBlock ?? "not read"}; stops at ${toBlock} ` +
+      `(${finalizedApplied ? "finalized block" : "margin"} applied)`
+    );
   }
 
   const captureId = captureIdFor(target, fromBlock, toBlock);
@@ -324,10 +357,13 @@ async function prepareTarget(
     row.sourceKind = readerFor(network).kind === "index" ? "index" : "rpc";
     row.sourceId = readerFor(network).id;
     await recordCoverage(row);
-    log.warn(`Nothing to fetch for ${label}: toBlock ${toBlock} is below fromBlock ${fromBlock}`);
+    // Say which bound ended the range early, because a finalized block that lags is a chain
+    // condition to look at, while the margin is just a day with nothing new yet.
+    const toBlockText = finalizedApplied ? `toBlock ${toBlock} (the chain's finalized block ${finalizedBlock})` : `toBlock ${toBlock}`;
+    log.warn(`Nothing to fetch for ${label}: ${toBlockText} is below fromBlock ${fromBlock}`);
     return { outcomes: [unit(
       "nothing_to_fetch", RAW_LOGS_TABLE,
-      `${label}: toBlock ${toBlock} is below fromBlock ${fromBlock}, so there was no range to read`,
+      `${label}: ${toBlockText} is below fromBlock ${fromBlock}, so there was no range to read`,
       { chainId: target.chainId, address: target.address, fromBlock, toBlock },
     )] };
   }
@@ -1105,11 +1141,61 @@ async function captureChain(
     }
   }
 
+  // ONE FINALIZED-BLOCK READ FOR THE CHAIN, after the ledger and before any target is prepared, when
+  // the read ends at the tip on a chain that publishes the tag. The head is read first, once, as the
+  // reference that tells a stale answer from a fresh one. No head, or no usable answer, refuses the
+  // whole chain, the same way an unknown tip does: no range was resolved, so no coverage row is
+  // written and none is claimed, and nothing is read. Other chains carry on.
+  let finalizedBlock: number | undefined;
+  if (needsFinalizedBlock(network, opts)) {
+    // Each read can return nothing or throw (a worker error, a malformed answer). Either one refuses
+    // this chain with a failed unit per target. A throw must not leave this function: it would skip
+    // the run summary and every chain after this one, which the tip read inside `prepareTarget`
+    // never did because it sat under the per-target catch.
+    let refusal: string | null = null;
+    try {
+      const head = await getChainTip(network);
+      if (head === null) {
+        refusal = `Chain tip unavailable for ${network.name}. Refusing to read: the finalized block cannot be judged without a head`;
+      } else {
+        try {
+          const finalized = await getFinalizedBlock(network, head);
+          if (finalized.block === null) {
+            refusal = `Finalized block unavailable for ${network.name}: ${finalized.errors.join(" | ")}`;
+          } else {
+            finalizedBlock = finalized.block;
+            // An endpoint that failed or answered a stale block is ignored when another one answered,
+            // and its reason would otherwise vanish. Kept as a warning so a node going bad is seen
+            // before it is the last one left.
+            if (finalized.errors.length > 0) {
+              log.warn(
+                `Finalized block for ${network.name} is ${finalized.block}, from the endpoints that ` +
+                `answered usably; ignored: ${finalized.errors.join(" | ")}`
+              );
+            }
+          }
+        } catch (e: any) {
+          refusal = `Finalized block unavailable for ${network.name}: ${e.message}`;
+        }
+      }
+    } catch (e: any) {
+      refusal = `Chain tip unavailable for ${network.name}: ${e.message}`;
+    }
+    if (refusal !== null) {
+      log.error(`${refusal}. Refusing to read: a bound that cannot be known is not a bound.`, { targets: targets.length });
+      return targets.map((t) => unit(
+        "failed", RAW_LOGS_TABLE,
+        `${t.contractName} ${t.address} on ${network.name}: ${refusal}`,
+        { chainId: t.chainId, address: t.address },
+      ));
+    }
+  }
+
   for (const target of targets) {
     try {
       // A contract with no row in the ledger has no coverage, the same answer an empty read gave.
       const captures = ledger ? (ledger.get(target.address.toLowerCase()) ?? []) : undefined;
-      const prepared = await prepareTarget(target, opts, captures);
+      const prepared = await prepareTarget(target, opts, captures, finalizedBlock);
       if ("outcomes" in prepared) outcomes.push(...prepared.outcomes);
       else sinks.push(prepared.sink);
     } catch (e: any) {

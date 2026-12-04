@@ -27,9 +27,10 @@ import {
   CONFIG, RAW_LOGS_TABLE, RAW_LOGS_SCHEMA, TRANSACTIONS_TABLE,
 } from "../../src/config.js";
 import {
-  setBigQueryClient, setReaderOverride, setWorkerRunner, resetAdapters,
+  setBigQueryClient, setReaderOverride, setRpcTransport, setWorkerRunner, resetAdapters,
 } from "../../src/adapters.js";
 import { BigQuerySimulator } from "../helpers/bq-simulator.js";
+import { makeWireRecorder } from "../helpers/wire-recorder.js";
 import {
   rawLogRow, RAW_LOGS_COLUMNS, TRANSACTIONS_COLUMNS, hash32,
 } from "../helpers/fixtures.js";
@@ -367,7 +368,7 @@ describe("the coverage ledger is read once per chain in a daily run", () => {
   const FRONTIER_A = 50_000_000;
   const FRONTIER_B = 50_005_000;
   const NEW_TO = 50_020_000;
-  const TIP = NEW_TO + 1_930;
+  const TIP = NEW_TO + 5_790;
 
   beforeEach(() => {
     // The chain tip is the only thing the worker is asked in a daily run with the reader replaced.
@@ -375,6 +376,10 @@ describe("the coverage ledger is read once per chain in a daily run", () => {
       if (req.op === "height") return { ok: true, height: TIP, ms: 1 };
       throw new Error(`unexpected worker op ${req.op}`);
     });
+    // A daily run on Celo also asks every rpc url for the finalized block. Here it is at the margin.
+    setRpcTransport(makeWireRecorder({
+      answers: { eth_getBlockByNumber: { number: "0x" + NEW_TO.toString(16), hash: hash32("finalized") } },
+    }).transport);
   });
 
   it("reads the ledger once per chain in a daily run", async () => {

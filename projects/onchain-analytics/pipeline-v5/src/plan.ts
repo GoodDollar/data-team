@@ -179,7 +179,7 @@ export function buildPlan(
           : "start from the coverage frontier, which plan mode does not read",
       opts.toBlock !== undefined
         ? `end at --to=${opts.toBlock}`
-        : `end at the chain tip minus ${network.finality.blocks} finality block(s), which plan mode does not read`,
+        : `end at the chain tip minus ${network.finality.blocks} finality block(s), or at the chain's finalized block when that is lower, which plan mode does not read`,
     ].join("; ");
 
     const spanVerdict = rangeResolved

@@ -63,6 +63,7 @@ The properties below follow from that, and every one of them is load bearing.
 | A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
 | Each chain's save ends with a **duplicate-key check** over the days it wrote, plus a day either side | BigQuery enforces no unique key, so a duplicate never errors and counts just double. The check counts stored rows against distinct keys in `RawLogs` and `Transactions`. A duplicate fails the run and sends its own Slack alert (`DUPLICATE_KEYS`). A check that cannot run, or that reads no rows, fails the run too (`DUPLICATE_CHECK_FAILED`), and the run's failure alert carries it. It reads only those days, never all history. `repair` runs the same check once, at the end, over every day its re-reads wrote |
 | A save happens **between chunks**, never inside one | A chunk is a block range, so a write never splits a block in the first place. The chain saves once it holds `CHUNK_SIZE_TARGET` log rows (100,000 by default, counted across all its contracts), and once more when the read ends |
+| A daily read stops at the **lower of head minus three times the measured finality margin and the chain's finalized block**. On Celo the margin is 5,790 blocks, about 97 minutes, and the finalized block is the lowest `eth_getBlockByNumber("finalized")` answer among the chain's rpc urls, read once per chain per run. No url answering refuses the chain's read (`Finalized block unavailable`). A run with an explicit `--to` never reads the tag | Only blocks the chain itself calls final are saved, because a stored row is never rewritten and a reorganised block would keep its first block facts. The run is daily, so a delay of an hour and a half costs nothing, and the finalized tag is the chain's own guarantee rather than our sample of it. The measurement behind the margin is in `src/config.ts` |
 | A chunk that returns nothing is a **negative to confirm**, not a result | An identical repeated log query on these endpoints returned zero seven times in ten one day and three times in ten the day before, with no errors raised |
 | A short collection is a **failure**, not an empty one | HyperSync announces truncation through `nextBlock`. A caller that ignores it reads truncation as absence |
 
@@ -244,6 +245,7 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | `verify` reports days as `amount_unreadable` | A value in `log_data` exceeded what the decoder can represent. It is reported rather than summed as a zero |
 | A run exits 1 with skipped chunks | The coverage row already holds the exact ranges. `repair` is the route; `backfill --from --to` is the manual one |
 | A range looks empty and you do not believe it | `calibrate --from --to`, which repeats the identical query against every source |
+| `Finalized block unavailable for CELO` in a failed unit | No rpc url gave a usable answer to `eth_getBlockByNumber("finalized")`, so the chain was not read and nothing was written or claimed. An answer is unusable when the call fails, returns null, returns block 0 or an empty number, or is stale: more than `FINALIZED_MAX_LAG_SECONDS` behind the chain head (default 43,200, 12 hours; 43,200 blocks on Celo), because the lowest answer wins and one node stuck in the past would otherwise end every range before it starts. It is temporary: run the day again. If it repeats, check the three Celo rpc urls in `src/config.ts`; the error text names each url and what it returned or how far behind it was. `Chain tip unavailable for CELO` in the same place means the head could not be read first, so the finalized answers could not be judged |
 | `REORG SUSPECTED` in the log | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). Check the block on chain before trusting those rows' block number, hash and timestamp |
 
 ---
@@ -288,6 +290,9 @@ successful production canary.
 - **No historical backfill has been run, and nothing has been run against production.** The
   pipeline has been exercised over small ranges on XDC and Ethereum against a sandbox dataset.
   The full history is a separate, larger piece of work with its own cost and access decisions.
+- **XDC and Ethereum also publish the finalized tag**, so their daily reads now need one of their
+  rpc urls to answer it, or the chain's read is refused (`Finalized block unavailable`). That was
+  not run for either chain; only Celo is in the trial.
 - **Ethereum has no index.** `eth.hypersync.xyz` does not resolve (nor does `fuse.hypersync.xyz`,
   for the dropped Fuse chain), so Ethereum is enumerated over JSON-RPC, which costs two calls per
   transaction and one per block on top of the log query. Hydration rotates across the available
