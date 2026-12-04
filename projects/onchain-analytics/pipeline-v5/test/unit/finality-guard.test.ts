@@ -337,6 +337,53 @@ describe("a finalized answer that cannot be trusted is no answer", () => {
   });
 });
 
+describe("a head read that throws refuses its own chain and nothing else", () => {
+  const XDC_CHAIN_ID = 50;
+  const XDC_CONTRACT = "0x22867567e2d80f2049200e25c6f31cb6ec2f0faf";
+  const XDC_URLS = NETWORKS.XDC.readers.rpcUrls;
+  const XDC_HEAD = 100_000_000;
+  const XDC_FRONTIER = 99_990_000;
+
+  it("f. resolves, fails every Celo target naming the tip, never reads Celo, and still runs the other chain", async () => {
+    sim.rowsOf("IngestionCoverage").push({
+      capture_id: `seed-${XDC_CONTRACT}`, run_id: "seed-run", chain_id: XDC_CHAIN_ID,
+      target_table: RAW_LOGS_TABLE, contract_address: XDC_CONTRACT, from_block: 1, to_block: XDC_FRONTIER,
+      status: "complete", skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+    });
+    // Celo's head read throws, the way a worker error does. XDC's answers.
+    setWorkerRunner(async (req: any) => {
+      if (req.op !== "height") throw new Error(`unexpected worker op ${req.op}`);
+      if (String(req.url).includes("celo")) throw new Error("simulated head outage");
+      return { ok: true, height: XDC_HEAD, ms: 1 };
+    });
+    const recorder = makeWireRecorder({
+      answers: {
+        eth_getBlockByNumber: (_params: unknown[], url: string) =>
+          blockAnswer(XDC_URLS.includes(url) ? XDC_HEAD - 3 : HEAD - MARGIN - 100),
+      },
+    });
+    setRpcTransport(recorder.transport);
+    const calls = readerRecording();
+
+    const result = await runPipeline({ mode: "daily", chains: ["CELO", "XDC"], addresses: [A, B, XDC_CONTRACT] });
+
+    const celo = result.summary.problems.filter((u) => u.chainId === CELO_CHAIN_ID);
+    expect(celo, "one failed unit per Celo target").toHaveLength(2);
+    for (const u of celo) {
+      expect(u.kind).toBe("failed");
+      expect(u.detail).toContain("Chain tip unavailable for CELO: simulated head outage");
+    }
+    expect(calls.some((c) => c.addresses.some((a) => a.toLowerCase() === A || a.toLowerCase() === B)),
+      "the Celo reader is never called").toBe(false);
+    expect(recorder.of("eth_getBlockByNumber").filter((c) => CELO_URLS.includes(c.url)),
+      "and the finalized tag is not asked on Celo").toHaveLength(0);
+    expect(rawLogsCoverage(A)).toHaveLength(0);
+    const xdcRead = calls.find((c) => c.addresses.some((a) => a.toLowerCase() === XDC_CONTRACT));
+    expect(xdcRead, "XDC still ran").toBeDefined();
+    expect(xdcRead!.to, "XDC stops at its own 15-block margin").toBe(XDC_HEAD - NETWORKS.XDC.finality.blocks);
+  });
+});
+
 describe("CONTROL: an explicit range never reads the finalized tag", () => {
   it("backfill with --from and --to makes no finalized call", async () => {
     // No answer is supplied for the method, so a call would throw WIRE_NO_ANSWER and be seen as a failure.
