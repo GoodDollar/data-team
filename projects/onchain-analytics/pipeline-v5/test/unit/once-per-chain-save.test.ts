@@ -482,6 +482,192 @@ describe("a save that throws", () => {
   });
 });
 
+// ------------------------------------------------------------ recovery after a partial save
+
+describe("recovery after a save that committed only part of its work", () => {
+  // A and B each emit a log of their own, and one transaction carries a log from each of them.
+  const SHARED = "shared-tx";
+  const PARTIAL: Emit[] = [
+    { address: A, block: FROM + 1, tx: "tx-a" },
+    { address: A, block: FROM + 3, tx: SHARED, logIndex: 0 },
+    { address: B, block: FROM + 3, tx: SHARED, logIndex: 1 },
+    { address: B, block: FROM + 2, tx: "tx-b" },
+  ];
+
+  /**
+   * Make one statement throw until `clear` is called. `shouldFail` sees the SQL and may count, so a
+   * test can fail "the second RawLogs MERGE" and not only the first.
+   */
+  function failStatement(shouldFail: (sql: string) => boolean, message: string) {
+    const real = sim.query.bind(sim);
+    let armed = true;
+    sim.query = async (request) => {
+      if (armed && shouldFail(request.query)) throw new Error(message);
+      return real(request);
+    };
+    return { clear: () => { armed = false; } };
+  }
+
+  const isMergeInto = (table: string) => (sql: string) =>
+    new RegExp(`^\\s*MERGE\\s+\`[^\`]*\\.${table}\`\\s+AS T`).test(sql);
+  const isCountOver = (table: string) => (sql: string) =>
+    new RegExp(`COUNT\\(\\*\\) AS n\\s+FROM\\s+\`[^\`]*\\.${table}\``).test(sql);
+
+  /** One row per key in both tables, read from the simulator itself and not from the pipeline. */
+  const noDuplicates = () => {
+    expect(sim.distinctKeys(RAW_LOGS_TABLE, ["chain_id", "tx_hash", "log_index"]).size,
+      "RawLogs: one row per key").toBe(sim.rowsOf(RAW_LOGS_TABLE).length);
+    expect(sim.distinctKeys(TRANSACTIONS_TABLE, ["chain_id", "tx_hash"]).size,
+      "Transactions: one row per key").toBe(sim.rowsOf(TRANSACTIONS_TABLE).length);
+  };
+  const checks = () => sim.statements.filter((s) => s.kind === "duplicate_report").length;
+  const problemText = (result: Awaited<ReturnType<typeof runPipeline>>) =>
+    result.summary.problems.map((u) => u.detail).join(" | ");
+  /** The run's own duplicate check: it ran, and it found no duplicate key. */
+  const duplicateCheckClean = (result: Awaited<ReturnType<typeof runPipeline>>, checksBefore: number) => {
+    expect(checks(), "the chain's duplicate check ran in this run").toBeGreaterThan(checksBefore);
+    expect(problemText(result)).not.toContain("DUPLICATE_KEYS");
+  };
+
+  it("keeps RawLogs rows and the counts when the Transactions MERGE throws, and a re-run completes without duplicates", async () => {
+    const fault = failStatement(isMergeInto(TRANSACTIONS_TABLE), "simulated Transactions outage");
+    readerGiving([chunkOf(FROM, TO, PARTIAL)]);
+
+    const first = await runPipeline(BACKFILL);
+
+    // The RawLogs save had committed, and its counts were taken from it before the next save threw.
+    expect(sim.rowsOf(RAW_LOGS_TABLE), "the RawLogs rows are stored").toHaveLength(4);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE)).toHaveLength(0);
+    for (const address of [A, B]) {
+      const rows = coverageRows(RAW_LOGS_TABLE, address);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe("incomplete");
+      expect(String(rows[0].error_message)).toContain("SAVE_FAILED: simulated Transactions outage");
+      expect(Number(rows[0].rows_inserted), "what the RawLogs save reported is kept").toBe(2);
+      expect(Number(rows[0].rows_merged)).toBe(2);
+    }
+    expect(first.failed).toBeGreaterThanOrEqual(2);
+    expect(problemText(first)).not.toContain("DUPLICATE_KEYS");
+    noDuplicates();
+
+    // Run again with the fault gone.
+    fault.clear();
+    const before = checks();
+    readerGiving([chunkOf(FROM, TO, PARTIAL)]);
+    const second = await runPipeline(BACKFILL);
+
+    expect(second.failed).toBe(0);
+    duplicateCheckClean(second, before);
+    noDuplicates();
+    expect(sim.rowsOf(RAW_LOGS_TABLE)).toHaveLength(4);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE), "tx-a, the shared one, and tx-b, each once").toHaveLength(3);
+    for (const address of [A, B]) {
+      const [, again] = coverageRows(RAW_LOGS_TABLE, address);
+      expect(again.status).toBe("complete");
+      expect(Number(again.rows_inserted), "the logs were already there").toBe(0);
+      expect(Number(again.rows_merged)).toBe(2);
+      const [txAgain] = coverageRows(TRANSACTIONS_TABLE, address);
+      expect(txAgain.status).toBe("complete");
+      // Two transactions each, one of them the shared one, and every one of them new this time.
+      expect(Number(txAgain.rows_merged)).toBe(2);
+      expect(Number(txAgain.rows_inserted)).toBe(2);
+    }
+  });
+
+  it("reports unknown counts as zero when the count after the MERGE throws, and a re-run skips the stored rows", async () => {
+    // The RawLogs MERGE really inserted its rows, and the count that would say how many failed. The
+    // save throws before it returns anything, so the contract's coverage row carries what earlier
+    // completed saves reported, which here is nothing: rows_inserted 0 and rows_merged 0.
+    const fault = failStatement(isCountOver(RAW_LOGS_TABLE), "simulated count outage");
+    readerGiving([chunkOf(FROM, TO, PARTIAL)]);
+
+    const first = await runPipeline(BACKFILL);
+
+    expect(sim.rowsOf(RAW_LOGS_TABLE), "the rows really were inserted").toHaveLength(4);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE), "the Transactions save never started").toHaveLength(0);
+    for (const address of [A, B]) {
+      const [row] = coverageRows(RAW_LOGS_TABLE, address);
+      expect(row.status).toBe("incomplete");
+      expect(String(row.error_message)).toContain("SAVE_FAILED: simulated count outage");
+      expect(Number(row.rows_inserted), "unknown, so only what earlier saves reported: nothing").toBe(0);
+      expect(Number(row.rows_merged)).toBe(0);
+    }
+    expect(problemText(first)).not.toContain("DUPLICATE_KEYS");
+    noDuplicates();
+
+    fault.clear();
+    const before = checks();
+    readerGiving([chunkOf(FROM, TO, PARTIAL)]);
+    const second = await runPipeline(BACKFILL);
+
+    expect(second.failed).toBe(0);
+    duplicateCheckClean(second, before);
+    noDuplicates();
+    expect(sim.rowsOf(RAW_LOGS_TABLE)).toHaveLength(4);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE)).toHaveLength(3);
+    for (const address of [A, B]) {
+      const [, again] = coverageRows(RAW_LOGS_TABLE, address);
+      expect(again.status).toBe("complete");
+      expect(Number(again.rows_merged), "both of its logs were offered").toBe(2);
+      expect(Number(again.rows_inserted), "and both were already stored, so skipped").toBe(0);
+    }
+  });
+
+  it("keeps the first save's counts when a later save in the same run throws, and a re-run completes without duplicates", async () => {
+    // A target of one row saves after every chunk. The first chunk saves in full; the second chunk's
+    // RawLogs MERGE throws.
+    CONFIG.CHUNK_SIZE_TARGET = 1;
+    let rawLogsMerges = 0;
+    const fault = failStatement((sql) => isMergeInto(RAW_LOGS_TABLE)(sql) && ++rawLogsMerges === 2,
+      "simulated second save outage");
+    const twoChunks = () => [
+      chunkOf(FROM, FROM + 4, [
+        { address: A, block: FROM + 1, tx: "tx-a1" },
+        { address: A, block: FROM + 2, tx: SHARED, logIndex: 0 },
+        { address: B, block: FROM + 2, tx: SHARED, logIndex: 1 },
+        { address: B, block: FROM + 3, tx: "tx-b1" },
+      ]),
+      chunkOf(FROM + 5, TO, [
+        { address: A, block: FROM + 6, tx: "tx-a2" },
+        { address: B, block: FROM + 7, tx: "tx-b2" },
+      ]),
+    ];
+    readerGiving(twoChunks());
+
+    const first = await runPipeline(BACKFILL);
+
+    expect(rawLogsMerges, "the second RawLogs save is the one that failed").toBe(2);
+    expect(sim.rowsOf(RAW_LOGS_TABLE), "the first chunk's logs are stored, the second's are not").toHaveLength(4);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE), "and so are the first chunk's transactions").toHaveLength(3);
+    for (const address of [A, B]) {
+      const [row] = coverageRows(RAW_LOGS_TABLE, address);
+      expect(row.status).toBe("incomplete");
+      expect(String(row.error_message)).toContain("SAVE_FAILED: simulated second save outage");
+      expect(Number(row.rows_inserted), "the first save's count is kept").toBe(2);
+      expect(Number(row.rows_merged)).toBe(2);
+    }
+    expect(problemText(first)).not.toContain("DUPLICATE_KEYS");
+    noDuplicates();
+
+    fault.clear();
+    const before = checks();
+    readerGiving(twoChunks());
+    const second = await runPipeline(BACKFILL);
+
+    expect(second.failed).toBe(0);
+    duplicateCheckClean(second, before);
+    noDuplicates();
+    expect(sim.rowsOf(RAW_LOGS_TABLE)).toHaveLength(6);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE), "tx-a1, the shared one, tx-b1, tx-a2 and tx-b2").toHaveLength(5);
+    for (const address of [A, B]) {
+      const [, again] = coverageRows(RAW_LOGS_TABLE, address);
+      expect(again.status).toBe("complete");
+      expect(Number(again.rows_merged), "three logs offered across the two saves").toBe(3);
+      expect(Number(again.rows_inserted), "the two from the first chunk were skipped, one is new").toBe(1);
+    }
+  });
+});
+
 // ----------------------------------------------------- the simulator models each new statement
 
 describe("CONTROL: the simulator models each statement shape this change added", () => {
