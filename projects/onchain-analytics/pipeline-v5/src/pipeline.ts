@@ -1164,6 +1164,15 @@ async function captureChain(
             refusal = `Finalized block unavailable for ${network.name}: ${finalized.errors.join(" | ")}`;
           } else {
             finalizedBlock = finalized.block;
+            // An endpoint that failed or answered a stale block is ignored when another one answered,
+            // and its reason would otherwise vanish. Kept as a warning so a node going bad is seen
+            // before it is the last one left.
+            if (finalized.errors.length > 0) {
+              log.warn(
+                `Finalized block for ${network.name} is ${finalized.block}, from the endpoints that ` +
+                `answered usably; ignored: ${finalized.errors.join(" | ")}`
+              );
+            }
           }
         } catch (e: any) {
           refusal = `Finalized block unavailable for ${network.name}: ${e.message}`;

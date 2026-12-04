@@ -235,6 +235,25 @@ describe("a finalized answer that cannot be trusted is no answer", () => {
     expect(calls[0].to, "min(head - 5,790, the lowest fresh answer)").toBe(HEAD - MARGIN - 700);
   });
 
+  it("a2. warns with the ignored url's reason when another url answered usably", async () => {
+    const answers = new Map<string, number>([
+      [CELO_URLS[0], HEAD - STALE],
+      [CELO_URLS[1], HEAD - MARGIN - 500],
+      [CELO_URLS[2], HEAD - MARGIN - 700],
+    ]);
+    finalizedAnswering((url) => answers.get(url) ?? null);
+    readerRecording();
+    const warnings = vi.spyOn(log, "warn");
+
+    const result = await runPipeline(DAILY);
+
+    expect(result.failed).toBe(0);
+    const text = warnings.mock.calls.map((c) => String(c[0])).join(" | ");
+    expect(text).toContain(`Finalized block for CELO is ${HEAD - MARGIN - 700}`);
+    expect(text).toContain(`finalized block ${HEAD - STALE} is ${STALE} blocks behind head ${HEAD}`);
+    warnings.mockRestore();
+  });
+
   it("b. refuses the chain when every url answers a stale block, and reads nothing", async () => {
     finalizedAnswering(() => HEAD - STALE);
     const calls = readerRecording();
