@@ -22,6 +22,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { runPipeline } from "../../src/pipeline.js";
+import { rescanPreviousDay } from "../../src/rescan.js";
+import { targetsFor } from "../../src/registry.js";
 import { storedLogKeys, ensureInfraTables } from "../../src/bq.js";
 import { windowsForDays } from "../../src/window.js";
 import { log, RUN_ID } from "../../src/log.js";
@@ -227,7 +229,9 @@ function arrange(s: Scenario = {}) {
   return { recorder, calls };
 }
 
-const rescanCaptureId = (from = FIRST, to = DAY_LAST) => `${RUN_ID}:rescan:${CELO_CHAIN_ID}:${from}-${to}`;
+/** The re-scan's capture id carries the attempt, so a second attempt of one run does not reuse it. */
+const rescanCaptureId = (from = FIRST, to = DAY_LAST, attempt = 1) =>
+  `${RUN_ID}:rescan:${attempt}:${CELO_CHAIN_ID}:${from}-${to}`;
 
 /** The coverage rows the re-scan wrote: no contract address, this run. */
 const rescanCoverage = (grain: string) =>
@@ -553,6 +557,62 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
 
     expect(warnings.mock.calls.map((c) => String(c[0])).join(" | "))
       .toMatch(/Re-scan of the previous day skipped on CELO: .*(failed|incomplete|refused)/);
+  });
+
+  it("3. a second attempt of the same run writes its re-scan rows under its own capture id", async () => {
+    arrange();
+    const targets = targetsFor(NETWORKS.CELO, { addresses: [A, B] });
+    const runStart = new Date("2026-06-10T01:00:00Z");
+
+    await rescanPreviousDay(NETWORKS.CELO, targets, DAY_LAST + 100, runStart, 1);
+    await rescanPreviousDay(NETWORKS.CELO, targets, DAY_LAST + 100, runStart, 2);
+
+    expect(rescanCoverage(RAW_LOGS_TABLE).map((r) => r.capture_id).sort())
+      .toEqual([rescanCaptureId(FIRST, DAY_LAST, 1), rescanCaptureId(FIRST, DAY_LAST, 2)]);
+    expect(rescanCoverage(TRANSACTIONS_TABLE).map((r) => r.capture_id).sort())
+      .toEqual([`${rescanCaptureId(FIRST, DAY_LAST, 1)}:tx`, `${rescanCaptureId(FIRST, DAY_LAST, 2)}:tx`]);
+  });
+
+  it("3. a run's own attempt number reaches the re-scan's capture id", async () => {
+    arrange();
+
+    await runPipeline({ ...DAILY, attempt: 2 });
+
+    const [cov] = rescanCoverage(RAW_LOGS_TABLE);
+    expect(cov.capture_id).toBe(rescanCaptureId(FIRST, DAY_LAST, 2));
+  });
+
+  it("11. logs inserted before the Transactions save failed are still announced, beside the failed unit", async () => {
+    // The RawLogs MERGE lands (L2 is stored), then the re-scan's Transactions MERGE fails. The logs
+    // are in the table, so the alert for them goes out from the failure path as well.
+    arrange();
+    const real = sim.query.bind(sim);
+    let transactionMerges = 0;
+    sim.query = async (request: any) => {
+      if (/MERGE\s+`[^`]*\.Transactions`/i.test(String(request.query)) && ++transactionMerges === 2) {
+        throw new Error("simulated Transactions outage");
+      }
+      return real(request);
+    };
+
+    const result = await runPipeline(DAILY);
+
+    expect(sim.rowsOf(RAW_LOGS_TABLE).map((r) => r.tx_hash), "L2 was inserted").toContain(hash32(L2.tx));
+    const failed = result.summary.units.filter((u) => u.kind === "failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].detail).toContain("RESCAN_FAILED");
+    expect(failed[0].detail).toContain("simulated Transactions outage");
+    expect(rescanAlerts(), "the inserted log is announced").toHaveLength(1);
+    expect(rescanAlerts()[0]).toContain(`Re-scan found 1 missing log(s) on CELO for ${DAY}`);
+    expect(rescanAlerts()[0]).toContain(`${B}: 1`);
+  });
+
+  it("11. a failed re-scan that inserted nothing announces nothing", async () => {
+    arrange({ failing: ["eth_getTransactionReceipt"] });
+
+    await runPipeline(DAILY);
+
+    expect(rescanAlerts()).toHaveLength(0);
   });
 
   it("records the re-scan on the ledger even when nothing was missing", async () => {

@@ -304,6 +304,15 @@ async function writeRunRecord(record: PipelineRunRecord): Promise<void> {
   }
 }
 
+/**
+ * The schema check before a mode runs. A daily run skips it: `runPipeline` makes the same check at
+ * the start of every attempt, so a warehouse error there is an attempt's failure and is retried
+ * (retry.ts), instead of ending the process before the retry loop starts.
+ */
+export async function ensureInfraBeforeRun(mode: string): Promise<void> {
+  if (mode !== "daily") await ensureInfraTables();
+}
+
 async function main(): Promise<void> {
   const opts = parseArgvOrExit();
   const startedAt = new Date().toISOString();
@@ -360,13 +369,13 @@ async function main(): Promise<void> {
   // code is computed from and the two cannot drift.
   let summary = new RunSummary();
   // A daily run records every attempt and sends its own alert as it stops (retry.ts), so once that
-  // has happened the single record and the single alert below are skipped. A daily run that fails
-  // before the loop starts (the first schema check, below) has recorded nothing and falls through
-  // to them, as every other mode does.
+  // has happened the single record and the single alert below are skipped. If the loop itself
+  // throws (it is written not to), nothing was recorded and the run falls through to them, as every
+  // other mode does.
   let dailyRecordedItself = false;
 
   try {
-    await ensureInfraTables();
+    await ensureInfraBeforeRun(opts.mode);
 
     switch (opts.mode) {
       case "daily": {

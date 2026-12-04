@@ -159,6 +159,8 @@ export interface StoppedProblem {
   blocks: string | null;
   source: string | null;
   error: string;
+  /** How many identical problems this line stands for. Absent means one. */
+  count?: number;
 }
 
 /** Slack refuses a section block over 3,000 characters; the alert stays under this. */
@@ -193,7 +195,7 @@ export async function alertRunStopped(args: {
   const head = [
     `:rotating_light: *Daily run failed* (exit ${args.exitCode}, run ${args.runId})`,
     `Attempts: ${args.attempt} of ${args.maxAttempts} (waited ${waitedText(args.waitedMinutes)}). Stopped: ${args.stopped}`,
-    `Problems in the last attempt (${args.problems.length}):`,
+    `Problems in the last attempt (${args.problems.reduce((n, p) => n + (p.count ?? 1), 0)}):`,
   ];
   const foot = `Full text: PipelineRuns.error_message for run ${args.runId}, and the run log.`;
 
@@ -201,15 +203,19 @@ export async function alertRunStopped(args: {
   const reserve = 40;
   let used = [...head, foot].reduce((n, l) => n + l.length + 1, 0);
   const lines: string[] = [];
+  const total = args.problems.reduce((n, p) => n + (p.count ?? 1), 0);
+  let listed = 0;
   for (const p of args.problems) {
+    const count = p.count ?? 1;
     const line =
       `- [${p.category}] ${dash(p.step)} ${dash(p.chain)} ${dash(p.contract)} blocks ${dash(p.blocks)} ` +
-      `via ${dash(p.source)}: ${p.error.slice(0, STOP_ALERT_ERROR_CHARS)}`;
+      `via ${dash(p.source)}: ${p.error.slice(0, STOP_ALERT_ERROR_CHARS)}${count > 1 ? ` (${count} times)` : ""}`;
     if (used + line.length + 1 > STOP_ALERT_LIMIT - reserve) break;
     lines.push(line);
     used += line.length + 1;
+    listed += count;
   }
-  if (lines.length < args.problems.length) lines.push(`... and ${args.problems.length - lines.length} more`);
+  if (listed < total) lines.push(`... and ${total - listed} more`);
 
   const headline = head[0];
   await postToSlack({

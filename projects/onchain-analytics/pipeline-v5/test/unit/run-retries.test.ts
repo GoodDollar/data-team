@@ -28,6 +28,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { runPipeline } from "../../src/pipeline.js";
 import { rescanPreviousDay } from "../../src/rescan.js";
 import { counterCheckUnits } from "../../src/counter-check.js";
@@ -335,7 +337,7 @@ describe("classifyFailure sorts a text into temporary, persistent or unclassifie
       ["hypersync.ts timeout", "HS_TIMEOUT after 120000ms, child killed", "temporary"],
       ["hypersync.ts spawn", "HS_SPAWN spawn node EAGAIN", "temporary"],
       ["hypersync.ts no result", "HS_NO_RESULT Segmentation fault", "temporary"],
-      ["hypersync.ts bad json", "HS_BAD_JSON Unexpected token", "unclassified"],
+      ["hypersync.ts bad json", "HS_BAD_JSON Unexpected token", "temporary"],
       ["hypersync.ts short collection", "attempt 2: SHORT_COLLECTION nextBlock 5 below toBlock 9 (archiveHeight unknown)", "temporary"],
       ["hypersync.ts range deadline", "HS_RANGE_DEADLINE: 5400000ms exceeded, blocks 1..2 not attempted", "temporary"],
       ["reader.ts range deadline", "RPC_RANGE_DEADLINE: blocks 1..2 not attempted", "temporary"],
@@ -358,7 +360,7 @@ describe("classifyFailure sorts a text into temporary, persistent or unclassifie
       ["rpc.ts connection refused", "RPC_FETCH connect ECONNREFUSED 1.2.3.4:443", "temporary"],
       ["rpc.ts name not found", "RPC_FETCH getaddrinfo ENOTFOUND forno.celo.org", "temporary"],
       ["rpc.ts a node answered with a JSON-RPC error", "RPC_ERROR {\"code\":-32000,\"message\":\"execution reverted\"}", "unclassified"],
-      ["rpc.ts a node answered with something that is not JSON", "BAD_JSON <html>", "unclassified"],
+      ["rpc.ts a node answered with something that is not JSON", "BAD_JSON <html>", "temporary"],
       ["rpc.ts refuted emptiness", "REFUTED: an independent endpoint found 2 log(s) in a range HyperSync reported empty", "temporary"],
       ["rpc.ts unconfirmed emptiness", "UNCONFIRMED: 1 of 3 endpoint(s) covered 1..2 without error and found nothing", "unclassified"],
       // ---- rescan.ts: RESCAN_FAILED wraps the text inside it
@@ -994,6 +996,19 @@ const failStatement = (when: (sql: string) => boolean, message: string) => {
   };
 };
 
+/** The first statement that matches throws once; every later one runs normally. */
+const failStatementOnce = (when: (sql: string) => boolean, message: string) => {
+  const real = sim.query.bind(sim);
+  let armed = true;
+  sim.query = async (request: any) => {
+    if (armed && when(String(request.query))) {
+      armed = false;
+      throw new Error(message);
+    }
+    return real(request);
+  };
+};
+
 describe("8. an incomplete capture's unit names the reader's error", () => {
   it("carries the cause in the unit text, so it can be classified and shown", async () => {
     const { classifyUnit } = await retry();
@@ -1202,7 +1217,8 @@ describe("the units each part of a run makes carry a step and a source", () => {
       expect(classifyUnit(u)).toBe("persistent");
     }
     // The save recorded the days it offered rows on before it threw, and the check then finds nothing
-    // there; that unit says so in words no pattern covers, which stops the run as unclassified.
+    // there; that unit says so in words no pattern covers, so it takes the category of the save
+    // failure beside it (a test below).
     const checks = result.summary.problems.filter((u) => u.detail.includes("DUPLICATE_CHECK_FAILED"));
     expect(checks.length).toBeGreaterThan(0);
     for (const u of checks) {
@@ -1211,15 +1227,20 @@ describe("the units each part of a run makes carry a step and a source", () => {
     }
   });
 
-  it("a save that fails for a passing reason is temporary", async () => {
-    const { classifyUnit } = await retry();
+  it("a save that fails for a passing reason is temporary, and so is every other problem of that attempt", async () => {
+    const { classifyProblems } = await retry();
     failStatement((sql) => /^\s*MERGE\s/i.test(sql), "Backend Error");
     readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
 
     const result = await runPipeline(RANGE);
 
     const saves = result.summary.problems.filter((u) => u.detail.includes("SAVE_FAILED"));
-    expect(saves.map(classifyUnit)).toEqual(["temporary", "temporary"]);
+    expect(saves.length).toBe(2);
+    // Every unit of the attempt, not only the save ones: the duplicate check that read an empty table
+    // beside them is part of the same outage.
+    expect(result.summary.problems.length).toBeGreaterThan(saves.length);
+    expect(classifyProblems(result.summary.problems), result.summary.problems.map((u) => u.detail).join("\n"))
+      .toEqual(result.summary.problems.map(() => "temporary"));
   });
 
   it("a duplicate check that cannot run: step duplicate_check, bigquery as source, classified by its cause", async () => {
@@ -1393,6 +1414,420 @@ describe("the units each part of a run makes carry a step and a source", () => {
     expect(units[0].detail).toContain("COUNTER_CHECK_UNREADABLE");
     expect(units[0].step).toBe("counter_check");
     expect(classifyUnit(units[0]), units[0].detail).toBe("temporary");
+  });
+});
+
+// --------------------------------------------------------------------------------- review fixes
+
+describe("a duplicate check that read an empty table takes the category of the save failure beside it", () => {
+  const EMPTY_READ =
+    "DUPLICATE_CHECK_FAILED: the duplicate check on RawLogs on CELO over a to b could not run: it read no rows " +
+    "over days this save offered rows on, so it cannot vouch for them";
+  const emptyCheck = (chainId = CELO_CHAIN_ID) =>
+    unit("failed", RAW_LOGS_TABLE, EMPTY_READ, { chainId, step: "duplicate_check", source: "bigquery" } as Partial<UnitOutcome>);
+  const save = (detail: string, chainId = CELO_CHAIN_ID) =>
+    unit("failed", RAW_LOGS_TABLE, `StaticOracle ${A} on CELO: SAVE_FAILED: ${detail}`, { chainId, step: "save", source: "bigquery" } as Partial<UnitOutcome>);
+
+  it("is temporary beside a temporary save failure on the same chain", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([save("Backend Error"), emptyCheck()])).toEqual(["temporary", "temporary"]);
+  });
+
+  it("is persistent beside a persistent save failure, whatever the order", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([emptyCheck(), save("Query exceeded limit for bytes billed")])).toEqual(["persistent", "persistent"]);
+  });
+
+  it("takes the worst category of the save failures on its chain", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([save("Backend Error"), save("something nobody wrote a pattern for"), emptyCheck()]))
+      .toEqual(["temporary", "unclassified", "unclassified"]);
+  });
+
+  it("stays unclassified with no save failure on its chain", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([emptyCheck()])).toEqual(["unclassified"]);
+    expect(classifyProblems([save("Backend Error", 1), emptyCheck()]), "a save failure on another chain is not borrowed")
+      .toEqual(["temporary", "unclassified"]);
+  });
+
+  it("leaves a duplicate check that failed for a stated reason with that reason's category", async () => {
+    const { classifyProblems } = await retry();
+    const timeout = unit("failed", RAW_LOGS_TABLE,
+      "DUPLICATE_CHECK_FAILED: the duplicate check on RawLogs on CELO over a to b could not run: Request timeout",
+      { chainId: CELO_CHAIN_ID } as Partial<UnitOutcome>);
+    expect(classifyProblems([save("Query exceeded limit for bytes billed"), timeout])).toEqual(["persistent", "temporary"]);
+  });
+
+  it("end to end: a first save that fails once on an empty table is retried and the run succeeds", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    failStatementOnce((sql) => /^\s*MERGE\s/i.test(sql), "Backend Error");
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+    const { records, recordAttempt } = recorder();
+
+    const result = await runDailyWithRetries(RANGE, runPipeline, recordAttempt);
+
+    expect(records[0].errorMessage).toContain("SAVE_FAILED");
+    expect(records[0].errorMessage).toContain("DUPLICATE_CHECK_FAILED");
+    expect(records[0].errorMessage).not.toContain("category=unclassified");
+    expect(waits, "one wait of 15 minutes").toEqual([900_000]);
+    expect(records.map((r) => r.exitCode), "nothing completed in the first attempt, which is exit 2").toEqual([2, 0]);
+    expect(result.exitCode).toBe(0);
+    expect(failureAlerts()).toHaveLength(0);
+    expect(sim.rowsOf(RAW_LOGS_TABLE).map((r) => r.tx_hash).sort()).toEqual([hash32("tx-a"), hash32("tx-b")].sort());
+  });
+});
+
+describe("HyperSync's own client errors and node lag are temporary", () => {
+  it("classifies the texts the HyperSync client and the nodes give", async () => {
+    const { classifyFailure } = await retry();
+    const table: [string, string][] = [
+      ["HS_NO_RESULT Error: execute http req: http response status code 503", "temporary"],
+      ["chunk 1..2: attempt 1: http response status code 429", "temporary"],
+      ["chunk 1..2: attempt 1: http response status code 502 Bad Gateway", "temporary"],
+      ["attempt 2: error sending request for url (https://celo.hypersync.xyz/query)", "temporary"],
+      ["attempt 2: Failed to execute http req", "temporary"],
+      ["BAD_JSON <html>", "temporary"],
+      ["HS_BAD_JSON Unexpected token < in JSON at position 0", "temporary"],
+      ["RPC_ERROR {\"code\":-32000,\"message\":\"header not found\"}", "temporary"],
+      ["RPC_ERROR {\"code\":-32000,\"message\":\"missing trie node 0xabc (path ) state is not available\"}", "temporary"],
+      ["RPC_ERROR {\"code\":-32000,\"message\":\"unknown block\"}", "temporary"],
+      // An RPC error that names no lag stays unclassified, and so does any other HTTP status.
+      ["RPC_ERROR {\"code\":-32000,\"message\":\"execution reverted\"}", "unclassified"],
+      ["attempt 1: http response status code 400", "unclassified"],
+    ];
+    for (const [text, expected] of table) expect(classifyFailure(text), text).toBe(expected);
+  });
+
+  it("overlap: none of the new patterns is shadowed by a persistent word in the same sentence", async () => {
+    const { classifyFailure } = await retry();
+    // A persistent word anywhere in a text wins, so each of these has to be free of one.
+    for (const text of [
+      "HS_NO_RESULT Error: execute http req: error sending request for url (https://celo.hypersync.xyz/query): connection closed",
+      "RPC_ERROR {\"code\":-32000,\"message\":\"missing trie node\"} from https://forno.celo.org",
+    ]) expect(classifyFailure(text), text).toBe("temporary");
+  });
+});
+
+describe("a node that answered 401 or 403 does not make a tip or finalized-block refusal persistent", () => {
+  it("classifies both refusals as temporary even with an HTTP_401 or HTTP_403 inside", async () => {
+    const { classifyFailure, classifyUnit } = await retry();
+    const finalized =
+      `StaticOracle ${A} on CELO: Finalized block unavailable for CELO: forno.celo.org: HTTP_401 unauthorized | ` +
+      "celo.drpc.org: null result, recorded as a negative requiring confirmation";
+    const tip = "Chain tip unavailable for CELO: https://x: HTTP_403 forbidden";
+    expect(classifyFailure(finalized)).toBe("temporary");
+    expect(classifyFailure(tip)).toBe("temporary");
+    expect(classifyUnit(unit("failed", RAW_LOGS_TABLE, finalized))).toBe("temporary");
+  });
+
+  it("a bare 401 or 403 stays persistent, and so does a permission text beside a refusal in another wrapper", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("https://x: HTTP_401 unauthorized")).toBe("persistent");
+    expect(classifyFailure("https://x: HTTP_403 forbidden")).toBe("persistent");
+    expect(classifyFailure("SAVE_FAILED: Access Denied: Table x. Chain tip unavailable for CELO")).toBe("persistent");
+  });
+});
+
+describe("an incomplete capture is classified by its real cause", () => {
+  const guard = { blockNumber: FROM, timestamp: TS, hash: hash32("g"), firstBlockNumber: FROM, firstParentHash: hash32("gp") };
+
+  it("a capture incomplete for no recorded cause but a rollback guard is not temporary", async () => {
+    const { classifyUnit } = await retry();
+    readerGiving([], {
+      complete: false, skipped: [[FROM, TO]], chunksPlanned: 1, chunksOk: 0, errors: [], rollbackGuards: [guard],
+    });
+
+    const result = await runPipeline({ ...RANGE, addresses: [A] });
+
+    const [u] = result.summary.problems;
+    expect(result.summary.problems).toHaveLength(1);
+    expect(u.kind).toBe("incomplete");
+    expect(u.detail).toContain("Cause: none recorded");
+    expect(u.detail).not.toContain("rollback_eligible");
+    expect(classifyUnit(u)).toBe("unclassified");
+    // The coverage row still carries the guard's note.
+    const row = sim.rowsOf("IngestionCoverage").find((r) => r.run_id === RUN_ID && r.target_table === RAW_LOGS_TABLE)!;
+    expect(String(row.error_message)).toContain("ROLLBACK_GUARD");
+  });
+
+  it("a guard beside a real cause leaves the cause to decide", async () => {
+    const { classifyUnit } = await retry();
+    readerGiving([], {
+      complete: false, skipped: [[FROM, TO]], chunksPlanned: 1, chunksOk: 0,
+      errors: [`chunk ${FROM}..${TO}: attempt 1: HS_TIMEOUT after 120000ms, child killed`], rollbackGuards: [guard],
+    });
+
+    const result = await runPipeline({ ...RANGE, addresses: [A] });
+
+    expect(classifyUnit(result.summary.problems[0])).toBe("temporary");
+    expect(result.summary.problems[0].detail).not.toContain("ROLLBACK_GUARD");
+  });
+
+  it("a complete read that a guard holds back is still temporary, by its status", async () => {
+    const { classifyUnit } = await retry();
+    readerGiving([], { rollbackGuards: [guard] });
+
+    const result = await runPipeline({ ...RANGE, addresses: [A] });
+
+    expect(result.summary.problems).toHaveLength(1);
+    expect(result.summary.problems[0].detail).toContain("is rollback_eligible:");
+    expect(classifyUnit(result.summary.problems[0])).toBe("temporary");
+  });
+});
+
+describe("a coverage row that cannot be written is a coverage_write problem, not a read", () => {
+  it("names step coverage_write and bigquery as source", async () => {
+    const { classifyUnit } = await retry();
+    failStatement((sql) => /INSERT INTO\s+`[^`]*\.IngestionCoverage`/.test(sql), "Request timeout");
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    const result = await runPipeline(RANGE);
+
+    const failed = result.summary.problems.filter((u) => u.detail.includes("Request timeout"));
+    expect(failed.length).toBeGreaterThan(0);
+    for (const u of failed) {
+      expect(u.step).toBe("coverage_write");
+      expect(u.source).toBe("bigquery");
+      expect(classifyUnit(u)).toBe("temporary");
+    }
+  });
+
+  it("a read that stops short is still step read", async () => {
+    readerGiving([], { complete: false, skipped: [[FROM, TO]], chunksPlanned: 1, chunksOk: 0, errors: ["HS_TIMEOUT"] });
+
+    const result = await runPipeline({ ...RANGE, addresses: [A] });
+
+    expect(result.summary.problems[0].step).toBe("read");
+    expect(result.summary.problems[0].source).toBe(CELO_READER);
+  });
+});
+
+describe("the stop alert", () => {
+  const ADDRS = Array.from({ length: 12 }, (_, i) => "0x" + (i + 1).toString(16).padStart(40, "0"));
+  const lines = (alert: string) => alert.split("\n").filter((l) => l.startsWith("- ["));
+
+  it("lists persistent and unclassified problems first, then temporary", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const { run } = scripted({
+      units: [
+        problem("HS_TIMEOUT first temporary"),
+        problem("a new kind of error"),
+        problem("DUPLICATE_KEYS: RawLogs", { step: "duplicate_check" }),
+        problem("HS_TIMEOUT second temporary"),
+      ],
+    });
+
+    await runDailyWithRetries(DAILY_OPTS, run, async () => {});
+
+    const shown = lines(failureAlerts()[0]);
+    expect(shown.map((l) => l.match(/^- \[(\w+)\]/)![1])).toEqual(["unclassified", "persistent", "temporary", "temporary"]);
+  });
+
+  it("collapses one problem repeated over many contracts into one line with a count", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const refusal = (a: string) =>
+      `Contract ${a} on CELO: Chain tip unavailable for CELO. Refusing to read: the finalized block cannot be judged without a head`;
+    const { run } = scripted({
+      units: [...ADDRS.map((a) => problem(refusal(a), { address: a, step: "chain_tip" })), problem("HS_TIMEOUT elsewhere")],
+    });
+
+    await runDailyWithRetries(DAILY_OPTS, run, async () => {});
+
+    const alert = failureAlerts()[0];
+    const shown = lines(alert);
+    expect(shown, "one line for the 12, one for the other problem").toHaveLength(2);
+    expect(shown[0]).toContain("(12 times)");
+    expect(shown[0]).toContain("Chain tip unavailable for CELO");
+    for (const a of ADDRS) expect(alert, "the 12 differing contracts are not listed one by one").not.toContain(a);
+    expect(alert).toContain("Problems in the last attempt (13):");
+  });
+
+  it("collapses identical texts on one contract and keeps its contract and blocks", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const { run } = scripted({ units: [problem("HS_TIMEOUT same"), problem("HS_TIMEOUT same"), problem("HS_TIMEOUT other")] });
+
+    await runDailyWithRetries(DAILY_OPTS, run, async () => {});
+
+    const shown = lines(failureAlerts()[0]);
+    expect(shown).toHaveLength(2);
+    expect(shown[0]).toContain("(2 times)");
+    expect(shown[0]).toContain(A);
+    expect(shown[0]).toContain("blocks 100..200");
+    expect(shown[1]).not.toContain("times");
+  });
+
+  it("does not collapse problems whose texts differ, and counts what it leaves out in problems", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const many = Array.from({ length: 60 }, (_, i) => problem(`HS_TIMEOUT number ${i} ${"y".repeat(900)}`));
+    const { run } = scripted({ units: many });
+
+    await runDailyWithRetries(DAILY_OPTS, run, async () => {});
+
+    const alert = failureAlerts()[0];
+    const shown = lines(alert);
+    const left = Number(alert.match(/\.\.\. and (\d+) more/)![1]);
+    expect(shown.length + left).toBe(60);
+    expect(alert.length).toBeLessThanOrEqual(2_900);
+  });
+
+  it("keeps one line per problem in the PipelineRuns text, collapse or not", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const { run } = scripted({ units: [problem("HS_TIMEOUT same"), problem("HS_TIMEOUT same")] });
+    const { records, recordAttempt } = recorder();
+
+    await runDailyWithRetries(DAILY_OPTS, run, recordAttempt);
+
+    expect(records[0].errorMessage.split("\n")).toHaveLength(2);
+  });
+});
+
+describe("a run's end-of-run warnings are sent once, after its last attempt", () => {
+  const storedUnderAnotherHash = (e: (typeof ONE_EACH)[number]) => rawLogRow({
+    chainId: CELO_CHAIN_ID, blockNumber: e.block, blockTimestamp: TS_ISO,
+    blockHash: hash32("block-hash-before-reorg"), txHash: hash32(e.tx), logIndex: 0,
+    contractAddress: e.address, captureId: "earlier-capture", runId: "earlier-run",
+  });
+  const reorgWarnings = () => notifications.map(slackText).filter((t) => /reorgani[sz]ation suspected/i.test(t));
+  const staleAlerts = () => notifications.map(slackText).filter((t) => t.includes("Data freshness alert"));
+  /** An attempt that fails once for a temporary reason after it has saved. */
+  const failFirstAttempt = () => failStatementOnce((sql) => /AS distinct_keys/.test(sql), "HTTP_503 bad gateway");
+  /** The simulator does not read views, so the freshness query is answered here: the newest row is from June 2026. */
+  let freshnessQueries = 0;
+  const answerFreshness = () => {
+    const real = sim.query.bind(sim);
+    sim.query = async (request: any) => {
+      if (/MAX\(block_timestamp\)\s+AS\s+max_ts/i.test(String(request.query))) {
+        freshnessQueries += 1;
+        return [[{ max_ts: { value: TS_ISO } }]] as any;
+      }
+      return real(request);
+    };
+  };
+  beforeEach(() => { freshnessQueries = 0; answerFreshness(); });
+
+  it("4. one reorg warning for a run of two attempts, sent after the second, with the count of one attempt", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, [storedUnderAnotherHash(ONE_EACH[0])]);
+    setNotifier({ post: async (p: Record<string, any>) => { notifications.push(p); if (/reorgani/i.test(slackText(p))) events.push("reorg warning"); } });
+    failFirstAttempt();
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+    const { records, recordAttempt } = recorder();
+
+    const result = await runDailyWithRetries(RANGE, runPipeline, recordAttempt);
+
+    expect(records.map((r) => r.exitCode), "the first attempt failed, the second passed").toEqual([1, 0]);
+    expect(result.exitCode).toBe(0);
+    expect(reorgWarnings(), "one warning, not one per attempt").toHaveLength(1);
+    expect(reorgWarnings()[0]).toContain(A);
+    expect(reorgWarnings()[0], "the same stored row seen twice is one row").toContain("1 log row(s)");
+    expect(events).toEqual(["record 1", "wait 15", "record 2", "reorg warning"]);
+  });
+
+  it("4. a run that stops failing still sends its one reorg warning", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, [storedUnderAnotherHash(ONE_EACH[0])]);
+    failStatement((sql) => /AS distinct_keys/.test(sql), "HTTP_503 bad gateway");
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    const result = await runDailyWithRetries(RANGE, runPipeline, async () => {});
+
+    expect(result.attempts).toBe(3);
+    expect(reorgWarnings()).toHaveLength(1);
+    expect(failureAlerts()).toHaveLength(1);
+  });
+
+  it("4. other modes keep one warning per runPipeline call", async () => {
+    sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, [storedUnderAnotherHash(ONE_EACH[0])]);
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    await runPipeline(RANGE);
+    await runPipeline(RANGE);
+
+    expect(reorgWarnings()).toHaveLength(2);
+  });
+
+  it("7. the freshness check runs once for a run of two attempts", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    failFirstAttempt();
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    const result = await runDailyWithRetries(RANGE, runPipeline, async () => {});
+
+    expect(result.attempts).toBe(2);
+    // The rows are from June 2026 and the real clock is later, so every check finds the chain stale.
+    expect(staleAlerts(), "one staleness alert for the run").toHaveLength(1);
+    expect(freshnessQueries).toBe(1);
+  });
+
+  it("7. a plain runPipeline call in daily mode still checks freshness itself", async () => {
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    await runPipeline(RANGE);
+
+    expect(staleAlerts()).toHaveLength(1);
+  });
+});
+
+describe("a daily run does not check the warehouse before its first attempt", () => {
+  it("skips the start-up schema check for daily and keeps it for the other modes", async () => {
+    const before = sim.statements.length;
+    await cli.ensureInfraBeforeRun("daily");
+    expect(sim.statements.length, "daily: nothing was asked of the warehouse").toBe(before);
+
+    await cli.ensureInfraBeforeRun("backfill");
+    expect(sim.statements.length, "backfill: the check ran").toBeGreaterThan(before);
+  });
+
+  it("a warehouse error at the start of an attempt is retried like any other temporary problem", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    failStatementOnce((sql) => /CREATE TABLE IF NOT EXISTS/i.test(sql), "Backend Error");
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+    const { records, recordAttempt } = recorder();
+
+    const result = await runDailyWithRetries(RANGE, runPipeline, recordAttempt);
+
+    expect(records[0].errorMessage).toContain("daily crashed: Backend Error");
+    expect(records[0].errorMessage).toContain("category=temporary");
+    expect(waits).toEqual([900_000]);
+    expect(result.exitCode).toBe(0);
+  });
+});
+
+describe("the run deadline cannot pass the job's own limit", () => {
+  const tsx = resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
+  const loadConfig = (deadline: string) => spawnSync(
+    process.execPath,
+    [tsx, "-e", "import('./src/config.ts').then((m) => console.log('deadline=' + m.CONFIG.RUN_DEADLINE_MINUTES))"],
+    { env: { ...process.env, ENVIO_API_TOKEN: "x", RUN_DEADLINE_MINUTES: deadline }, encoding: "utf8", cwd: process.cwd() },
+  );
+
+  it("loads 340 and exits 2 above it", () => {
+    const ok = loadConfig("340");
+    expect(ok.stdout, ok.stderr).toContain("deadline=340");
+    const refused = loadConfig("341");
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain("RUN_DEADLINE_MINUTES");
+    expect(refused.stderr).toContain("340");
+  });
+
+  it("still takes the default of 330 when nothing is set", () => {
+    const run = spawnSync(
+      process.execPath,
+      [tsx, "-e", "import('./src/config.ts').then((m) => console.log('deadline=' + m.CONFIG.RUN_DEADLINE_MINUTES))"],
+      { env: { ...process.env, ENVIO_API_TOKEN: "x", RUN_DEADLINE_MINUTES: "" }, encoding: "utf8", cwd: process.cwd() },
+    );
+    expect(run.stdout, run.stderr).toContain("deadline=330");
   });
 });
 

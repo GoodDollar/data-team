@@ -246,6 +246,18 @@ export interface PipelineOpts {
    * takes its own start.
    */
   runStart?: Date;
+  /**
+   * Which attempt of a daily run this is, from 1. It goes into the re-scan's capture id, so a second
+   * attempt writes its coverage rows under its own id instead of repeating the first one's. Left
+   * out, 1.
+   */
+  attempt?: number;
+  /**
+   * Set by the retry loop: the run's end-of-run steps that belong to the whole run and not to one
+   * attempt (the freshness check and the reorganisation warning) are left to `finishDailyRun`,
+   * which the loop calls once after the last attempt. Left out, the run does them itself.
+   */
+  deferEndOfRun?: boolean;
 }
 
 export interface PipelineResult {

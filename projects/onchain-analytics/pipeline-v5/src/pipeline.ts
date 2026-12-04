@@ -90,7 +90,14 @@ const savedDays = new Map<string, { tableId: string; chainId: number; network: s
  * were first written with, and the run does not fail for it; it sends one warning at its end. Per
  * process, like `savedDays`, and cleared when a run starts.
  */
-const reorgSuspected = new Map<string, { chain: string; contract: string; logs: number; transactions: number }>();
+type ReorgSuspect = { chain: string; contract: string; logs: number; transactions: number };
+const reorgSuspected = new Map<string, ReorgSuspect>();
+/**
+ * The same, kept across the attempts of one daily run so that it sends one warning for the run and
+ * not one per attempt. An attempt reads the same stored rows again, so the figure kept for a
+ * contract is the largest any attempt saw and not the sum. Cleared when a run's first attempt starts.
+ */
+const reorgSuspectedInRun = new Map<string, ReorgSuspect>();
 
 function recordSavedDays(tableId: string, chainId: number, network: string, rows: Record<string, any>[]): void {
   const k = `${tableId}|${chainId}`;
@@ -367,7 +374,7 @@ async function prepareTarget(
     row.status = "nothing_to_fetch";
     row.sourceKind = readerFor(network).kind === "index" ? "index" : "rpc";
     row.sourceId = readerFor(network).id;
-    await recordCoverage(row);
+    await writeCoverage(row);
     // Say which bound ended the range early, because a finalized block that lags is a chain
     // condition to look at, while the margin is just a day with nothing new yet.
     const toBlockText = finalizedApplied ? `toBlock ${toBlock} (the chain's finalized block ${finalizedBlock})` : `toBlock ${toBlock}`;
@@ -403,7 +410,7 @@ async function prepareTarget(
       row.sourceKind = readerFor(network).kind === "index" ? "index" : "rpc";
       row.sourceId = readerFor(network).id;
       row.errorMessage = reason;
-      await recordCoverage(row);
+      await writeCoverage(row);
       refusals.push(unit(
         "refused_budget", grain,
         `${label} blocks ${fromBlock}..${toBlock}: ${span.reason}`,
@@ -845,6 +852,12 @@ function makeSink(p: PreparedCapture) {
         held.logs += reorgSuspects;
         held.transactions += txReorgSuspects;
         reorgSuspected.set(key, held);
+        const kept = reorgSuspectedInRun.get(key);
+        reorgSuspectedInRun.set(key, {
+          chain: held.chain, contract: held.contract,
+          logs: Math.max(kept?.logs ?? 0, held.logs),
+          transactions: Math.max(kept?.transactions ?? 0, held.transactions),
+        });
       }
       if (reorgSuspects > 0) {
         notes.push(
@@ -892,7 +905,7 @@ function makeSink(p: PreparedCapture) {
       row.headAtCapture = fetch.headAtCapture;
       row.completedAt = nowIso();
       row.errorMessage = notes.join(" | ").slice(0, 4000);
-      await recordCoverage(row);
+      await writeCoverage(row);
 
       // The transactions written by this capture get their own coverage row, because they are a
       // different grain into a different table and an empty Transactions table for a range has to
@@ -932,7 +945,7 @@ function makeSink(p: PreparedCapture) {
         );
       }
       txRow.errorMessage = txNotes.join(" | ").slice(0, 4000);
-      await recordCoverage(txRow);
+      await writeCoverage(txRow);
 
       if (status !== "complete") {
         // THE CAUSE IS IN THE TEXT. The reader's own error ("HS_TIMEOUT after 120000ms", "every
@@ -944,7 +957,13 @@ function makeSink(p: PreparedCapture) {
         // which is also a word the retry's temporary list matches, so every incomplete capture
         // looked temporary by its own sentence whatever its cause. The status above carries the
         // words the list matches for the two cases that are temporary by status.
-        const cause = notes.join(" | ").slice(0, 2_000);
+        //
+        // The rollback-guard note is left out of the cause. It says the capture is "recorded
+        // 'rollback_eligible'", which is another word the temporary list matches, so a capture that
+        // stopped for an unknown reason with a guard held would have read as temporary on the guard's
+        // sentence alone. The count of guards is in the sentence above, and the note is on the coverage
+        // row. A capture whose status really is rollback_eligible is temporary by that status.
+        const cause = notes.filter((n) => !n.startsWith("ROLLBACK_GUARD:")).join(" | ").slice(0, 2_000);
         throw new IncompleteFetchError(
           `${label} ${fromBlock}..${toBlock} is ${status}: ${fetch.skipped.length} skipped chunk(s), ` +
           `${unconfirmed.length} unconfirmed empty range(s), ${rollbackHeld.length} rollback ` +
@@ -1002,10 +1021,26 @@ function makeSink(p: PreparedCapture) {
 type CaptureSink = ReturnType<typeof makeSink>;
 
 /**
+ * Write one coverage row, marking a failure as a coverage write. The step of a unit that fails
+ * because its coverage row could not be inserted is `coverage_write` against BigQuery, and without
+ * the mark it would read as a failed read from the chain's reader.
+ */
+async function writeCoverage(row: CoverageRecord): Promise<void> {
+  try {
+    await recordCoverage(row);
+  } catch (e: any) {
+    if (e !== null && typeof e === "object") e.coverageWrite = true;
+    throw e;
+  }
+}
+
+/**
  * The step and source of a capture that threw. The chain writer wraps every failed save as
- * `SAVE_FAILED: `, so that prefix is what tells a save (BigQuery) from a read (the chain's reader).
+ * `SAVE_FAILED: `, so that prefix is what tells a save (BigQuery) from a read (the chain's reader);
+ * `writeCoverage` marks a failed coverage insert, which is BigQuery as well.
  */
 function stepAndSourceOf(network: NetworkConfig, e: any): { step: string; source: string } {
+  if (e?.coverageWrite === true) return { step: "coverage_write", source: "bigquery" };
   return String(e?.message ?? e).startsWith("SAVE_FAILED:")
     ? { step: "save", source: "bigquery" }
     : { step: "read", source: readerFor(network).id };
@@ -1263,14 +1298,15 @@ async function captureChain(
     } catch (e: any) {
       log.error(`Failed to prepare ${target.contractName} ${target.address} on ${network.name}: ${e.message}`);
       // A target fails here when its range could not be resolved: the chain tip, or a coverage row
-      // that could not be written for a range it declined. `read` is the reader's step for the rest.
+      // that could not be written for a range it declined (`coverage_write`). `read` is the reader's
+      // step for the rest.
       const tip = String(e?.message ?? e).startsWith("Chain tip unavailable");
       outcomes.push(unit(
         "failed", RAW_LOGS_TABLE,
         `${target.contractName} ${target.address} on ${network.name}: ${e.message}`,
         {
           chainId: target.chainId, address: target.address,
-          step: tip ? "chain_tip" : "read", source: readerFor(network).id,
+          ...(tip ? { step: "chain_tip", source: readerFor(network).id } : stepAndSourceOf(network, e)),
         },
       ));
     }
@@ -1380,6 +1416,8 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   await ensureInfraTables();
   savedDays.clear();
   reorgSuspected.clear();
+  // The first attempt of a run starts the run's reorganisation list; a later attempt adds to it.
+  if ((opts.attempt ?? 1) === 1) reorgSuspectedInRun.clear();
 
   const summary = new RunSummary();
   const networks = selectedNetworks(opts.chains);
@@ -1498,7 +1536,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
         if ("skip" in plan) {
           log.warn(`Re-scan of the previous day skipped on ${network.name}: ${plan.skip}`);
         } else {
-          const rescan = await rescanPreviousDay(network, targets, plan.captureEnd, runStart);
+          const rescan = await rescanPreviousDay(network, targets, plan.captureEnd, runStart, opts.attempt ?? 1);
           for (const outcome of rescan.units) summary.add(outcome);
           // Its RawLogs rows count in the run's total the way a capture unit's do (inserted plus
           // skipped), without a unit of its own: a re-scan that ran is not a capture.
@@ -1512,7 +1550,9 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
     }
   }
 
-  if (opts.mode === "daily") await checkFreshness(networks);
+  // A run that is one attempt of several leaves the freshness check to `finishDailyRun`, so the run
+  // checks once and not once per attempt.
+  if (opts.mode === "daily" && !opts.deferEndOfRun) await checkFreshness(networks);
 
   // THE CONTRACT'S OWN COUNTERS, last, so it sees every chain's capture, re-scan and duplicate check.
   // Only a daily run with no explicit range, and only the chains this run ingested cleanly: a
@@ -1528,21 +1568,39 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   // chain now reports in another block keeps the stored row, and says so on the coverage row. That
   // is accepted, and the run does not fail for it; this is the single line per run that makes it
   // visible to someone who is not reading coverage rows. A failed alert is logged and nothing more.
-  if (reorgSuspected.size > 0) {
-    const suspects = [...reorgSuspected.values()].sort((x, y) =>
-      x.chain === y.chain ? (x.contract < y.contract ? -1 : x.contract > y.contract ? 1 : 0) : (x.chain < y.chain ? -1 : 1));
-    log.warn(
-      `REORG_SUSPECTED on ${suspects.length} contract(s): stored rows kept their first block facts`,
-      { suspects },
-    );
-    try {
-      await alertReorgSuspected(RUN_ID, suspects);
-    } catch (e: any) {
-      log.error(`Could not send the reorg warning: ${e.message}`);
-    }
-  }
+  // An attempt of a daily run with retries leaves it to `finishDailyRun`: one warning for the run.
+  if (!opts.deferEndOfRun) await warnReorgSuspected();
 
   return resultOf(summary, totalRows);
+}
+
+/** Send the one reorganisation warning for the run, if any save flagged a suspect. Never throws. */
+async function warnReorgSuspected(): Promise<void> {
+  if (reorgSuspectedInRun.size === 0) return;
+  const suspects = [...reorgSuspectedInRun.values()].sort((x, y) =>
+    x.chain === y.chain ? (x.contract < y.contract ? -1 : x.contract > y.contract ? 1 : 0) : (x.chain < y.chain ? -1 : 1));
+  // Said once: what was sent is not kept for a later run in the same process.
+  reorgSuspectedInRun.clear();
+  log.warn(
+    `REORG_SUSPECTED on ${suspects.length} contract(s): stored rows kept their first block facts`,
+    { suspects },
+  );
+  try {
+    await alertReorgSuspected(RUN_ID, suspects);
+  } catch (e: any) {
+    log.error(`Could not send the reorg warning: ${e.message}`);
+  }
+}
+
+/**
+ * What a daily run does once, after its last attempt, because it belongs to the run and not to one
+ * attempt: the freshness check, and the one reorganisation warning with the suspects any attempt saw.
+ * The retry loop calls it; a run that is not retried does the same two things at the end of
+ * `runPipeline` itself.
+ */
+export async function finishDailyRun(opts: PipelineOpts): Promise<void> {
+  await checkFreshness(selectedNetworks(opts.chains));
+  await warnReorgSuspected();
 }
 
 /**

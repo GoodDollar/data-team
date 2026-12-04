@@ -54,6 +54,21 @@ function envPositiveInts(key: string, fallback: string): number[] {
   return list;
 }
 
+/**
+ * The most RUN_DEADLINE_MINUTES may be. The daily workflow's job limit is 350 minutes, and a deadline
+ * above 340 would leave no room for checkout, install and the last attempt's own record inside it.
+ */
+export const RUN_DEADLINE_MAX_MINUTES = 340;
+
+function envRunDeadline(key: string, fallback: number): number {
+  const n = envInt(key, fallback);
+  if (n > RUN_DEADLINE_MAX_MINUTES) {
+    console.error(`[FATAL] Env ${key} is ${n} minutes, and the most allowed is ${RUN_DEADLINE_MAX_MINUTES}: the daily job's own limit is 350.`);
+    process.exit(2);
+  }
+  return n;
+}
+
 // -- Core config --
 
 export const CONFIG = {
@@ -165,9 +180,11 @@ export const CONFIG = {
    * The most a daily run, retries and waits included, may take, in minutes. 330 sits under the
    * workflow's 350-minute job limit (and GitHub's 360) with room for checkout, install and the final
    * record. Before each wait the run checks that the time used, the wait, and the longest attempt so
-   * far still fit; if they do not it stops and says so.
+   * far still fit; if they do not it stops and says so. A value above 340 is refused at load (exit 2).
+   * Only the waits are bounded by this: the last attempt itself is not, so one that runs longer than
+   * the time left is ended by the job's 350-minute limit with no final record or alert.
    */
-  RUN_DEADLINE_MINUTES: envInt("RUN_DEADLINE_MINUTES", 330),
+  RUN_DEADLINE_MINUTES: envRunDeadline("RUN_DEADLINE_MINUTES", 330),
 
   /**
    * Hours a protocol day must have ended before a daily run checks it against the contract's own
