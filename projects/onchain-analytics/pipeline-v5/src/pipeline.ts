@@ -51,7 +51,7 @@ import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./c
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
-import { chainsIngestedCleanly, checkCountersAfterDaily } from "./counter-check.js";
+import { checkCountersAfterDaily } from "./counter-check.js";
 import { now, nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
@@ -1461,7 +1461,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   // chain that failed or read nothing would report a mismatch that is expected noise. A mismatch
   // or an unreadable contract is a failed unit, so the run exits nonzero (counter-check.ts).
   if (opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined) {
-    for (const outcome of await checkCountersAfterDaily(chainsIngestedCleanly(summary, inScope), runStart)) {
+    for (const outcome of await checkCountersAfterDaily(inScope, summary, runStart)) {
       summary.add(outcome);
     }
   }

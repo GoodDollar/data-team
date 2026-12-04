@@ -122,31 +122,62 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
 }
 
 /**
- * Check each given chain against its contract's counters, and return the units the run owes.
+ * Check the chains of a daily run against their contracts' daily counters, and return the units the
+ * run owes.
  *
- * `chains` are the chains the run ingested cleanly (`chainsIngestedCleanly`), and `runStartedAt` is
- * when the run began: the settle margin is counted from the start, because the daily read ended at
- * a head taken then, and a run that took hours must not pull in a day that read never reached.
- * One call to `runVerify` per chain, because the days are a chain's own (each contract's protocol
- * day opens at its own periodStart). A chain with no daily counter is logged and skipped.
+ * `networks` are the run's chains and `summary` what the run did with them. A chain is checked only
+ * when it was ingested cleanly (`chainsIngestedCleanly`) AND this run read its daily-counter contract
+ * itself with a completed RawLogs unit: a run limited with --addresses that left the contract out has
+ * not read the claims the counter counts, and would report them missing. A chain with a counter that
+ * is skipped says why in a warning, because a check that silently did not run reads like a clean one.
+ *
+ * `runStartedAt` is when the run began: the settle margin is counted from the start, because the
+ * daily read ended at a head taken then, and a run that took hours must not pull in a day that read
+ * never reached. One call to `runVerify` per chain, narrowed to that chain's daily counter alone, so a
+ * chain's other oracles (XDC's invite stats, which read all history) never run here.
  *
  * A mismatch is also sent as its own alert, after its unit exists, so a failed alert cannot lose
  * the finding.
  */
-export async function checkCountersAfterDaily(chains: NetworkConfig[], runStartedAt: Date): Promise<UnitOutcome[]> {
+export async function checkCountersAfterDaily(
+  networks: NetworkConfig[],
+  summary: RunSummary,
+  runStartedAt: Date
+): Promise<UnitOutcome[]> {
   const units: UnitOutcome[] = [];
 
-  for (const network of chains) {
+  for (const network of networks) {
     const oracle = ORACLES.find((o) => o.network.chainId === network.chainId && o.kind === "ubi_daily");
     if (!oracle) {
       log.info(`Counter check: no contract counter on ${network.name}, so nothing to compare`);
+      continue;
+    }
+    if (chainsIngestedCleanly(summary, [network]).length === 0) {
+      const problem = summary.units.find((u) =>
+        u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
+      log.warn(
+        `Counter check skipped on ${network.name}: ` +
+        (problem
+          ? `the run left a ${problem.kind} unit on the chain (first: ${problem.detail.slice(0, 200)})`
+          : "the run completed no RawLogs read on the chain")
+      );
+      continue;
+    }
+    const readIt = summary.units.some((u) =>
+      u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
+      (u.address ?? "").toLowerCase() === oracle.address);
+    if (!readIt) {
+      log.warn(
+        `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
+        `(a run limited with --addresses, or nothing left to fetch for it), so its claims were not read`
+      );
       continue;
     }
     const days = counterCheckDays(oracle, runStartedAt);
 
     let report: VerificationReport;
     try {
-      report = await runVerify({ mode: "verify", chains: [network.name], days });
+      report = await runVerify({ mode: "verify", chains: [network.name], days }, (o) => o === oracle);
     } catch (e: any) {
       const detail = `COUNTER_CHECK_FAILED: ${String(e?.message ?? e)}`;
       log.error(detail, { chain: network.name, days });

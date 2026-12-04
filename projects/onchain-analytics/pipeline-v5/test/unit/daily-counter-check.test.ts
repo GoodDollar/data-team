@@ -23,7 +23,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { keccak256, toHex } from "viem";
 import { runPipeline } from "../../src/pipeline.js";
 import { ensureInfraTables } from "../../src/bq.js";
-import { RUN_ID } from "../../src/log.js";
+import { log, RUN_ID } from "../../src/log.js";
 import { captureExitCodeFor, RunSummary, unit } from "../../src/outcome.js";
 import type { DayVerdict, OracleCheck, VerificationReport } from "../../src/reconcile.js";
 import { runVerify, topic0Of } from "../../src/reconcile.js";
@@ -57,7 +57,10 @@ const HEAD = DAY_LAST + MARGIN + 500;
 const FRONTIER = FIRST - 1_000;
 
 const RUN_AT = "2026-06-10T01:00:00Z";
-const DAILY = { mode: "daily" as const, chains: ["CELO"], addresses: [A, B] };
+/** The daily run reads the UBIScheme too: the check runs only when the run read the contract it compares. */
+const DAILY = { mode: "daily" as const, chains: ["CELO"], addresses: [A, B, UBI] };
+/** A daily run limited to two other contracts, which never reads the UBIScheme. */
+const DAILY_WITHOUT_UBI = { mode: "daily" as const, chains: ["CELO"], addresses: [A, B] };
 
 const sel = (sig: string) => keccak256(toHex(sig)).slice(0, 10);
 const SEL = {
@@ -97,7 +100,7 @@ beforeEach(async () => {
   CONFIG.CONFIRM_EMPTY_CHUNKS = false;
   CONFIG.RPC_PAUSE_MS = 0;
   await ensureInfraTables();
-  for (const address of [A, B]) {
+  for (const address of [A, B, UBI]) {
     sim.rowsOf("IngestionCoverage").push({
       capture_id: `seed-${address}`, run_id: "seed-run", chain_id: CELO_CHAIN_ID,
       target_table: RAW_LOGS_TABLE, contract_address: address, from_block: 1, to_block: FRONTIER,
@@ -351,6 +354,48 @@ describe("a daily run ends with the contract counter check", () => {
     expect(claimerDaysAsked(recorder), "the days settled at the START of the run").toEqual([D - 3, D - 2]);
   });
 
+  it("4b. a claim in the last second of a protocol day counts in that day", async () => {
+    const D = protocolDay(RUN_AT);
+    const { ledger } = arrange();
+    agreeingDay(D - 2, [100n], ledger);
+    ledger.set(D - 1, { claimers: 1, amountRaw: 70n });
+    sim.rowsOf(RAW_LOGS_TABLE).push({
+      ...ubiRow(D - 1, 0, 70n), block_timestamp: isoOf(dayWindow(D - 1, PERIOD_START)[1] - 1),
+    });
+
+    const result = await runPipeline(DAILY);
+
+    expect(counterUnits(result.summary)).toHaveLength(0);
+    expect(sim.rowsOf("OracleReconciliation").map((r) => r.verdict)).toEqual(["exact", "exact"]);
+  });
+
+  it("4c. a mismatch still fails the run and alerts when the reconciliation ledger cannot be written", async () => {
+    const D = protocolDay(RUN_AT);
+    const { ledger } = arrange();
+    agreeingDay(D - 2, [100n], ledger);
+    ledger.set(D - 1, { claimers: 2, amountRaw: 150n });
+    sim.rowsOf(RAW_LOGS_TABLE).push(ubiRow(D - 1, 0, 50n));
+    const realDataset = sim.dataset.bind(sim);
+    (sim as any).dataset = (id: string, o?: any) => {
+      const d: any = realDataset(id, o);
+      const realTable = d.table.bind(d);
+      d.table = (t: string) => {
+        const tb = realTable(t);
+        if (t === "OracleReconciliation") tb.load = async () => { throw new Error("simulated ledger load outage"); };
+        return tb;
+      };
+      return d;
+    };
+
+    const result = await runPipeline(DAILY);
+
+    const units = counterUnits(result.summary);
+    expect(units).toHaveLength(1);
+    expect(units[0].detail.startsWith("COUNTER_CHECK_MISMATCH:"), units[0].detail).toBe(true);
+    expect(counterAlerts()).toHaveLength(1);
+    expect(captureExitCodeFor(result.summary)).toBe(1);
+  });
+
   it("6a. the verify command with named days does not scan for the newest timestamp", async () => {
     const D = protocolDay(RUN_AT);
     const { ledger } = arrange();
@@ -537,6 +582,51 @@ describe("CONTROLS: when the counter check must not run", () => {
     expect(result.failed).toBe(0);
     expect(recorder.of("eth_call"), "no eth_call").toHaveLength(0);
     expect(sim.rowsOf("OracleReconciliation")).toHaveLength(0);
+  });
+
+  it("7c. no counter check when the run did not read the contract, and a warning says why", async () => {
+    const warnings = vi.spyOn(log, "warn");
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger } = arrange();
+    // The contract counts claims the warehouse does not hold, because this run never read the contract.
+    ledger.set(D - 1, { claimers: 3, amountRaw: 300n });
+
+    const result = await runPipeline(DAILY_WITHOUT_UBI);
+
+    expect(recorder.of("eth_call"), "no eth_call").toHaveLength(0);
+    expect(counterUnits(result.summary)).toHaveLength(0);
+    expect(captureExitCodeFor(result.summary)).toBe(0);
+    expect(warnings.mock.calls.map((c) => String(c[0])).join(" | "))
+      .toContain(`Counter check skipped on CELO: this run did not read the contract ${UBI}`);
+  });
+
+  it("7d. a chain skipped because its run was not clean is named in a warning", async () => {
+    const warnings = vi.spyOn(log, "warn");
+    arrange({ primaryResult: (from, to) => ({ complete: false, skipped: [[from, to]], chunksOk: 0 }) });
+
+    await runPipeline(DAILY);
+
+    expect(warnings.mock.calls.map((c) => String(c[0])).join(" | "))
+      .toMatch(/Counter check skipped on CELO: the run left a (incomplete|failed) unit/);
+  });
+
+  it("7e. a chain with other oracles is checked against its daily counter alone", async () => {
+    // XDC has two oracles: its UBIScheme's daily counter and the invite contract's lifetime stats,
+    // which read all history. The daily check must ask the first and never the second.
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const xdcUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.XDC.chainId && o.kind === "ubi_daily")!;
+    const invites = ORACLES.find((o) => o.network.chainId === NETWORKS.XDC.chainId && o.kind === "invites_stats")!;
+    expect(invites, "the fixture needs XDC's second oracle").toBeDefined();
+    const { recorder } = arrange();
+    const summary = new RunSummary();
+    summary.add(unit("completed", RAW_LOGS_TABLE, "done", { chainId: NETWORKS.XDC.chainId, address: xdcUbi.address }));
+
+    await checkCountersAfterDaily([NETWORKS.XDC], summary, new Date(RUN_AT));
+
+    const contractsAsked = new Set(recorder.of("eth_call").map((c) => String((c.params[0] as { to: string }).to).toLowerCase()));
+    expect(contractsAsked.has(xdcUbi.address), "the daily counter is read").toBe(true);
+    expect(contractsAsked.has(invites.address), "the invite stats are not").toBe(false);
+    expect(sim.statements.some((st) => st.sql.includes("RawLogsAllHistory")), "no all-history read").toBe(false);
   });
 
   it("9. no counter check in a daily run with an explicit block range", async () => {

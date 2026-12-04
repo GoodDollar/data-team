@@ -354,10 +354,12 @@ successful production canary.
   the 97 minute read lag, so a day still being read is not judged. A warehouse that has never held those two days (a
   fresh sandbox, or a run that is more than a day behind) reports them `missing` and the run fails until they are read.
   It runs only in a `daily` run with no `--from` and `--to`, and only for a chain whose capture, re-scan and duplicate
-  check left no failed, incomplete or refused unit. A run limited with `--addresses` that leaves out the UBIScheme still
-  checks it against what earlier runs stored. A chain with no UBIScheme counter (Fuse, Ethereum) is logged and skipped;
-  the check is built and tested for Celo, and an XDC daily run that ingests cleanly would check the XDC UBIScheme the
-  same way.
+  check left no failed, incomplete or refused unit, and that read the UBIScheme itself in this run (a run limited with
+  `--addresses` that leaves it out is not checked). A chain skipped for either reason is named in a warning with the
+  reason. Only the chain's daily counter is checked; XDC's invite statistics, which read all history, stay with the
+  standalone `verify`. A chain with no UBIScheme counter (Fuse, Ethereum) is logged and skipped. The check is built and
+  tested for Celo, and an XDC daily run that ingests cleanly would check the XDC UBIScheme the same way. If the
+  `OracleReconciliation` record cannot be written, the error is logged and the day verdicts still decide the run.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".
