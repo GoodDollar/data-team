@@ -173,7 +173,12 @@ export async function rescanPreviousDay(
       `RESCAN_UNSUPPORTED: ${network.name} names the re-scan source ${JSON.stringify(network.readers.rescanSource)}, ` +
       `and only "rpc" is built`;
     log.error(detail);
-    return { units: [unit("unsupported", RAW_LOGS_TABLE, detail, { chainId: network.chainId })], rows: 0 };
+    return {
+      units: [unit("unsupported", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "rescan", source: `rpc:${hostsOf(network.readers.rpcUrls)}`,
+      })],
+      rows: 0,
+    };
   }
 
   const urls = network.readers.rpcUrls;
@@ -437,6 +442,7 @@ export async function rescanPreviousDay(
     }
     return done([unit("failed", RAW_LOGS_TABLE, detail, {
       chainId: network.chainId, fromBlock: range?.from, toBlock: range?.to,
+      step: "rescan", source: `rpc:${hostsOf(urls)}`,
     })]);
   }
 }

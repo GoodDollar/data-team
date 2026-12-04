@@ -49,7 +49,7 @@ import {
 } from "./bq.js";
 import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./coverage.js";
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
-import { alertStaleness, alertDuplicateKeys } from "./slack.js";
+import { alertStaleness, alertDuplicateKeys, alertReorgSuspected } from "./slack.js";
 import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
 import { chainsIngestedCleanly, checkCountersAfterDaily } from "./counter-check.js";
 import { now, nowIso } from "./adapters.js";
@@ -83,6 +83,14 @@ function captureIdFor(target: CaptureTarget, fromBlock: number, toBlock: number)
  * is still checked. Per process, like `captureSeq`, and cleared when a run starts.
  */
 const savedDays = new Map<string, { tableId: string; chainId: number; network: string; days: Set<string> }>();
+
+/**
+ * The contracts whose saves flagged a reorganisation suspect in this run: stored rows the chain now
+ * reports in a different block. The save is insert-only, so those rows keep the block facts they
+ * were first written with, and the run does not fail for it; it sends one warning at its end. Per
+ * process, like `savedDays`, and cleared when a run starts.
+ */
+const reorgSuspected = new Map<string, { chain: string; contract: string; logs: number; transactions: number }>();
 
 function recordSavedDays(tableId: string, chainId: number, network: string, rows: Record<string, any>[]): void {
   const k = `${tableId}|${chainId}`;
@@ -147,6 +155,7 @@ export async function checkSavedDays(chainId?: number): Promise<UnitOutcome[]> {
         outcomes.push(unit("failed", tableId, detail, {
           chainId: entry.chainId,
           fromBlock: report.minBlock ?? undefined, toBlock: report.maxBlock ?? undefined,
+          step: "duplicate_check", source: "bigquery",
         }));
         // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
         try {
@@ -157,7 +166,7 @@ export async function checkSavedDays(chainId?: number): Promise<UnitOutcome[]> {
       } catch (e: any) {
         const detail = `DUPLICATE_CHECK_FAILED: the duplicate check on ${tableId} on ${network} over ${span} could not run: ${e.message}`;
         log.error(detail);
-        outcomes.push(unit("failed", tableId, detail, { chainId: entry.chainId }));
+        outcomes.push(unit("failed", tableId, detail, { chainId: entry.chainId, step: "duplicate_check", source: "bigquery" }));
       }
     }
   }
@@ -366,7 +375,10 @@ async function prepareTarget(
     return { outcomes: [unit(
       "nothing_to_fetch", RAW_LOGS_TABLE,
       `${label}: ${toBlockText} is below fromBlock ${fromBlock}, so there was no range to read`,
-      { chainId: target.chainId, address: target.address, fromBlock, toBlock },
+      {
+        chainId: target.chainId, address: target.address, fromBlock, toBlock,
+        step: "chain_tip", source: readerFor(network).id,
+      },
     )] };
   }
 
@@ -395,7 +407,7 @@ async function prepareTarget(
       refusals.push(unit(
         "refused_budget", grain,
         `${label} blocks ${fromBlock}..${toBlock}: ${span.reason}`,
-        { chainId: target.chainId, address: target.address, fromBlock, toBlock },
+        { chainId: target.chainId, address: target.address, fromBlock, toBlock, step: "budget" },
       ));
     }
     log.error(`REFUSED ${label}: ${span.reason}`, {
@@ -826,6 +838,14 @@ function makeSink(p: PreparedCapture) {
       const { inserted, skipped, distinctOffered, reorgSuspects, txInserted, txSkipped, txReorgSuspects } = counts;
 
       const notes = [...fetch.errors, ...unconfirmed];
+      if (reorgSuspects > 0 || txReorgSuspects > 0) {
+        // Kept for the one warning at the end of the run, listed per contract.
+        const key = `${network.chainId}|${target.address}`;
+        const held = reorgSuspected.get(key) ?? { chain: network.name, contract: target.address, logs: 0, transactions: 0 };
+        held.logs += reorgSuspects;
+        held.transactions += txReorgSuspects;
+        reorgSuspected.set(key, held);
+      }
       if (reorgSuspects > 0) {
         notes.push(
           `REORG_SUSPECTED: ${reorgSuspects} row(s) already stored under a key the chain now reports ` +
@@ -915,11 +935,22 @@ function makeSink(p: PreparedCapture) {
       await recordCoverage(txRow);
 
       if (status !== "complete") {
+        // THE CAUSE IS IN THE TEXT. The reader's own error ("HS_TIMEOUT after 120000ms", "every
+        // endpoint failed") used to stay on the coverage row only, so the unit said that chunks were
+        // skipped and not why, and a retry could not tell a node that timed out from a defect. It is
+        // the same notes the coverage row carries, cut at 2,000 characters.
+        //
+        // The count below says "unconfirmed empty", with a space. It used to say "uncorroborated",
+        // which is also a word the retry's temporary list matches, so every incomplete capture
+        // looked temporary by its own sentence whatever its cause. The status above carries the
+        // words the list matches for the two cases that are temporary by status.
+        const cause = notes.join(" | ").slice(0, 2_000);
         throw new IncompleteFetchError(
           `${label} ${fromBlock}..${toBlock} is ${status}: ${fetch.skipped.length} skipped chunk(s), ` +
-          `${unconfirmed.length} uncorroborated empty range(s), ${rollbackHeld.length} rollback ` +
+          `${unconfirmed.length} unconfirmed empty range(s), ${rollbackHeld.length} rollback ` +
           `guard(s) holding blocks at or below the start. The coverage row records the gap, so the ` +
-          `next run resumes at the edge of the last clean capture rather than above it.`
+          `next run resumes at the edge of the last clean capture rather than above it. ` +
+          `Cause: ${cause === "" ? "none recorded" : cause}`
         );
       }
 
@@ -957,6 +988,10 @@ function makeSink(p: PreparedCapture) {
           {
             chainId: target.chainId, address: target.address, fromBlock, toBlock,
             rows: txInserted + txSkipped,
+            // Only an incomplete grain is a problem, and it is one the reader made: it did not
+            // return a transaction a captured log points at.
+            step: txStatus === "complete" ? undefined : "read",
+            source: txStatus === "complete" ? undefined : fetch.sourceId,
           },
         ),
       ];
@@ -965,6 +1000,16 @@ function makeSink(p: PreparedCapture) {
 }
 
 type CaptureSink = ReturnType<typeof makeSink>;
+
+/**
+ * The step and source of a capture that threw. The chain writer wraps every failed save as
+ * `SAVE_FAILED: `, so that prefix is what tells a save (BigQuery) from a read (the chain's reader).
+ */
+function stepAndSourceOf(network: NetworkConfig, e: any): { step: string; source: string } {
+  return String(e?.message ?? e).startsWith("SAVE_FAILED:")
+    ? { step: "save", source: "bigquery" }
+    : { step: "read", source: readerFor(network).id };
+}
 
 /**
  * Read one block range ONCE for every target in it, and give each target its own verdict.
@@ -1038,7 +1083,7 @@ async function captureBatch(
   const failedUnit = (s: CaptureSink, e: any): UnitOutcome[] => [unit(
     e instanceof IncompleteFetchError ? "incomplete" : "failed",
     RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
-    { chainId: network.chainId, address: s.member.address },
+    { chainId: network.chainId, address: s.member.address, ...stepAndSourceOf(network, e) },
   )];
 
   // EACH SINK IN TURN: its verdict, then its coverage rows straight away. A verdict can run a
@@ -1149,7 +1194,7 @@ async function captureChain(
       return targets.map((t) => unit(
         "failed", RAW_LOGS_TABLE,
         `${t.contractName} ${t.address} on ${network.name}: COVERAGE_READ_FAILED: ${e.message}`,
-        { chainId: t.chainId, address: t.address },
+        { chainId: t.chainId, address: t.address, step: "coverage_read", source: "bigquery" },
       ));
     }
   }
@@ -1196,10 +1241,14 @@ async function captureChain(
     }
     if (refusal !== null) {
       log.error(`${refusal}. Refusing to read: a bound that cannot be known is not a bound.`, { targets: targets.length });
+      // The tip comes from the chain's reader; the finalized block from its rpc urls.
+      const source = refusal.startsWith("Chain tip unavailable")
+        ? readerFor(network).id
+        : `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`;
       return targets.map((t) => unit(
         "failed", RAW_LOGS_TABLE,
         `${t.contractName} ${t.address} on ${network.name}: ${refusal}`,
-        { chainId: t.chainId, address: t.address },
+        { chainId: t.chainId, address: t.address, step: "chain_tip", source },
       ));
     }
   }
@@ -1213,10 +1262,16 @@ async function captureChain(
       else sinks.push(prepared.sink);
     } catch (e: any) {
       log.error(`Failed to prepare ${target.contractName} ${target.address} on ${network.name}: ${e.message}`);
+      // A target fails here when its range could not be resolved: the chain tip, or a coverage row
+      // that could not be written for a range it declined. `read` is the reader's step for the rest.
+      const tip = String(e?.message ?? e).startsWith("Chain tip unavailable");
       outcomes.push(unit(
         "failed", RAW_LOGS_TABLE,
         `${target.contractName} ${target.address} on ${network.name}: ${e.message}`,
-        { chainId: target.chainId, address: target.address },
+        {
+          chainId: target.chainId, address: target.address,
+          step: tip ? "chain_tip" : "read", source: readerFor(network).id,
+        },
       ));
     }
   }
@@ -1234,7 +1289,7 @@ async function captureChain(
       outcomes.push(unit(
         e instanceof IncompleteFetchError ? "incomplete" : "failed",
         RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
-        { chainId: network.chainId, address: s.member.address },
+        { chainId: network.chainId, address: s.member.address, ...stepAndSourceOf(network, e) },
       ));
     }
   }
@@ -1320,9 +1375,11 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   // Taken before anything is read, so a capture that runs past midnight cannot move the previous-day
   // re-scan onto a different day, and the counter check's settle margin is measured from the run's
   // start.
-  const runStart = now();
+  // A run that is one attempt of several is handed the first attempt's start instead (retry.ts).
+  const runStart = opts.runStart ?? now();
   await ensureInfraTables();
   savedDays.clear();
+  reorgSuspected.clear();
 
   const summary = new RunSummary();
   const networks = selectedNetworks(opts.chains);
@@ -1333,6 +1390,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
       "unsupported", PARENT_GRAIN,
       `no configured chain matched --chains=${asked}; known chains are ` +
       `${Object.values(NETWORKS).map((n) => n.name).join(", ")}`,
+      { step: "startup" },
     ));
     return resultOf(summary, 0);
   }
@@ -1345,7 +1403,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   const { usable: inScope, refused: outOfScope } = partitionByReleaseScope(networks);
   for (const r of outOfScope) {
     log.error(`UNSUPPORTED: ${r.detail}`, { chainId: r.network.chainId });
-    summary.add(unit("unsupported", RAW_LOGS_TABLE, r.detail, { chainId: r.network.chainId }));
+    summary.add(unit("unsupported", RAW_LOGS_TABLE, r.detail, { chainId: r.network.chainId, step: "startup" }));
   }
 
   // The run size budget, checked before anything is written, including a capability gap row. A
@@ -1373,7 +1431,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
         summary.add(unit(
           "refused_budget", RAW_LOGS_TABLE,
           `${target.contractName} ${target.address} on ${network.name} was never attempted: ${runSize.reason}`,
-          { chainId: target.chainId, address: target.address },
+          { chainId: target.chainId, address: target.address, step: "budget" },
         ));
       }
     }
@@ -1390,7 +1448,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
       summary.add(unit(
         "unsupported", RAW_LOGS_TABLE,
         `${network.name} has no adequate reader: ${reason}`,
-        { chainId: network.chainId },
+        { chainId: network.chainId, step: "startup" },
       ));
       continue;
     }
@@ -1405,7 +1463,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
       summary.add(unit(
         "unsupported", RAW_LOGS_TABLE,
         `no contract in the control plane for ${network.name} matched ${filter}`,
-        { chainId: network.chainId },
+        { chainId: network.chainId, step: "startup" },
       ));
       continue;
     }
@@ -1463,6 +1521,24 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   if (opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined) {
     for (const outcome of await checkCountersAfterDaily(chainsIngestedCleanly(summary, inScope), runStart)) {
       summary.add(outcome);
+    }
+  }
+
+  // THE ONE WARNING FOR THE INSERT-ONLY TRADE-OFF. A save that finds a stored row under a key the
+  // chain now reports in another block keeps the stored row, and says so on the coverage row. That
+  // is accepted, and the run does not fail for it; this is the single line per run that makes it
+  // visible to someone who is not reading coverage rows. A failed alert is logged and nothing more.
+  if (reorgSuspected.size > 0) {
+    const suspects = [...reorgSuspected.values()].sort((x, y) =>
+      x.chain === y.chain ? (x.contract < y.contract ? -1 : x.contract > y.contract ? 1 : 0) : (x.chain < y.chain ? -1 : 1));
+    log.warn(
+      `REORG_SUSPECTED on ${suspects.length} contract(s): stored rows kept their first block facts`,
+      { suspects },
+    );
+    try {
+      await alertReorgSuspected(RUN_ID, suspects);
+    } catch (e: any) {
+      log.error(`Could not send the reorg warning: ${e.message}`);
     }
   }
 

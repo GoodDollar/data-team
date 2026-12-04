@@ -14,7 +14,7 @@
  * chains, and the mapping of a verification report onto the units and alerts of a run.
  */
 
-import { CONFIG, ORACLES, RAW_LOGS_TABLE } from "./config.js";
+import { CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE } from "./config.js";
 import type { OracleConfig } from "./config.js";
 import { dayOf } from "./oracle.js";
 import { runVerify } from "./reconcile.js";
@@ -57,6 +57,20 @@ export function chainsIngestedCleanly(summary: RunSummary, networks: NetworkConf
   });
 }
 
+/**
+ * What the check talked to, as the unit's source: `oracle:` and the hosts of the state urls the
+ * contract is read from. The same choice `consensusRead` makes (rpc.ts): the state urls, then the
+ * archive urls, then the log urls. A report that compared nothing names no chain id, so the chain
+ * the run asked about is found by its name. Null when the chain is not known.
+ */
+function oracleSourceOf(chainId: number | null, chainName?: string): string | null {
+  const network = Object.values(NETWORKS).find((n) => (chainId === null ? n.name === chainName : n.chainId === chainId));
+  if (!network) return null;
+  const r = network.readers;
+  const urls = r.stateRpcUrls.length > 0 ? r.stateRpcUrls : r.archiveRpcUrls.length > 0 ? r.archiveRpcUrls : r.rpcUrls;
+  return `oracle:${urls.map((u) => new URL(u).host).join("+")}`;
+}
+
 /** What one compared day says, in the words an alert and a unit both use. */
 const dayFacts = (d: DayVerdict): string =>
   `contract ${d.oracleCount}, warehouse ${d.distinctRows} distinct (${d.storedRows} stored), ` +
@@ -90,7 +104,9 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   if (report.outcome === "clean") return [];
 
   const chainIds = new Set(report.checks.map((c) => c.chainId));
-  const fields = { chainId: chainIds.size === 1 ? [...chainIds][0] : null };
+  const chainId = chainIds.size === 1 ? [...chainIds][0] : null;
+  const asked = report.chainsSelected.length === 1 ? report.chainsSelected[0] : undefined;
+  const fields = { chainId, step: "counter_check", source: oracleSourceOf(chainId, asked) };
   const failed = (detail: string): UnitOutcome[] => [unit("failed", RAW_LOGS_TABLE, detail, fields)];
 
   if (report.discrepantUnits > 0) {
@@ -150,7 +166,9 @@ export async function checkCountersAfterDaily(chains: NetworkConfig[], runStarte
     } catch (e: any) {
       const detail = `COUNTER_CHECK_FAILED: ${String(e?.message ?? e)}`;
       log.error(detail, { chain: network.name, days });
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId),
+      }));
       continue;
     }
 

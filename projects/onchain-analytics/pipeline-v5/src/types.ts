@@ -238,6 +238,14 @@ export interface PipelineOpts {
   maxCaptureBlocks?: number;
   /** Guard. Largest number of contracts one run may attempt. */
   maxCaptures?: number;
+  /**
+   * When the run began, for a run that is one attempt of several. A daily run is tried again after
+   * a temporary failure, and every attempt has to work from the FIRST attempt's start: the day the
+   * re-scan reads and the settle margin of the counter check are both measured from it, and an
+   * attempt that started after midnight would otherwise look at a different day. Left out, a run
+   * takes its own start.
+   */
+  runStart?: Date;
 }
 
 export interface PipelineResult {

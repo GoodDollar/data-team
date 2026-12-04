@@ -16,6 +16,7 @@ import { resolve } from "path";
 import { CONFIG, NETWORKS, selectedNetworks } from "./config.js";
 import { log, flushLogs, RUN_ID } from "./log.js";
 import { runPipeline } from "./pipeline.js";
+import { runDailyWithRetries } from "./retry.js";
 import { runVerify } from "./reconcile.js";
 import { runDedup, runRepair, reportCoverage } from "./repair.js";
 import { runCalibrate } from "./calibrate.js";
@@ -29,7 +30,7 @@ import {
   executionStatusOf, PARENT_GRAIN,
   type ReadOnlyOutcome, type ReadOnlyResult, type UnitOutcome,
 } from "./outcome.js";
-import type { PipelineOpts } from "./types.js";
+import type { PipelineOpts, PipelineRunRecord } from "./types.js";
 
 const VALID_MODES = [
   "daily", "backfill", "plan", "verify", "dedup", "repair", "calibrate", "coverage",
@@ -243,6 +244,66 @@ function readOnlyOutcomeOf(result: boolean | ReadOnlyResult): ReadOnlyOutcome {
   return result.outcome;
 }
 
+/**
+ * The PipelineRuns row for one run, or for one attempt of a daily run. Every column is derived from
+ * the summary the exit code was computed from, so the row cannot disagree with it.
+ */
+export function runRecordFor(a: {
+  mode: string;
+  startedAt: string;
+  completedAt: string;
+  exitCode: number;
+  totalRows: number;
+  summary: RunSummary;
+  errorMessage?: string;
+  chainsProcessed: string;
+}): PipelineRunRecord {
+  const t = a.summary.totals;
+  return {
+    runId: RUN_ID,
+    mode: a.mode,
+    startedAt: a.startedAt,
+    completedAt: a.completedAt,
+    exitCode: a.exitCode,
+    totalRowsMerged: a.totalRows,
+    contractsProcessed: t.completed,
+    contractsFailed: t.refused + t.unsupported + t.incomplete + t.failed,
+    host: hostname(),
+    errorMessage: a.errorMessage,
+    chainsProcessed: a.chainsProcessed,
+    capturesPlanned: t.planned,
+    capturesOk: t.completed,
+    // A run that finished with failed captures did NOT succeed, whatever its exit code, and this
+    // column is where that is queryable. A count that appears only in console output does not
+    // exist.
+    capturesFailed: t.refused + t.unsupported + t.incomplete + t.failed,
+    pipelineVersion: CONFIG.PIPELINE_VERSION,
+    // Plan task 11. The run record now carries the same typed outcome the exit code was
+    // computed from, so `PipelineRuns` reconciles exactly to child outcomes instead of to two
+    // numbers that were incremented separately from them.
+    executionStatus: executionStatusOf(a.exitCode, a.summary),
+    unitsPlanned: t.planned,
+    unitsAttempted: t.attempted,
+    unitsCompleted: t.completed,
+    unitsNoop: t.noop,
+    unitsRefused: t.refused,
+    unitsUnsupported: t.unsupported,
+    unitsFailed: t.incomplete + t.failed,
+    outcomeCountsByGrain: a.summary.countsByGrainJson(),
+    releaseSha: CONFIG.RELEASE_SHA,
+    planHash: CONFIG.PLAN_HASH,
+  };
+}
+
+/** Write a run's record. A failure to write it is logged and never replaces the run's own outcome. */
+async function writeRunRecord(record: PipelineRunRecord): Promise<void> {
+  try {
+    await recordPipelineRun(record);
+  } catch (e: any) {
+    log.warn(`Failed to record PipelineRun: ${e.message}`);
+  }
+}
+
 async function main(): Promise<void> {
   const opts = parseArgvOrExit();
   const startedAt = new Date().toISOString();
@@ -298,12 +359,36 @@ async function main(): Promise<void> {
   // Every mode ends with one summary, so the run record is filled from the same object the exit
   // code is computed from and the two cannot drift.
   let summary = new RunSummary();
+  // A daily run records every attempt and sends its own alert as it stops (retry.ts), so once that
+  // has happened the single record and the single alert below are skipped. A daily run that fails
+  // before the loop starts (the first schema check, below) has recorded nothing and falls through
+  // to them, as every other mode does.
+  let dailyRecordedItself = false;
 
   try {
     await ensureInfraTables();
 
     switch (opts.mode) {
-      case "daily":
+      case "daily": {
+        const result = await runDailyWithRetries(opts, runPipeline, async (attempt) => {
+          await writeRunRecord(runRecordFor({
+            mode: opts.mode,
+            startedAt: attempt.startedAt,
+            completedAt: attempt.completedAt,
+            exitCode: attempt.exitCode,
+            totalRows: attempt.totalRows,
+            summary: attempt.summary,
+            errorMessage: attempt.errorMessage,
+            chainsProcessed: networks.map((n) => n.chainId).join(","),
+          }));
+        });
+        dailyRecordedItself = true;
+        summary = result.summary;
+        totalRows = result.totalRows;
+        exitCode = result.exitCode;
+        errorMessage = result.errorMessage === "" ? undefined : result.errorMessage;
+        break;
+      }
       case "backfill": {
         const result = await runPipeline(opts);
         summary = result.summary;
@@ -382,49 +467,17 @@ async function main(): Promise<void> {
   const completedAt = new Date().toISOString();
   const t = summary.totals;
 
-  try {
-    await recordPipelineRun({
-      runId: RUN_ID,
-      mode: opts.mode,
-      startedAt,
-      completedAt,
-      exitCode,
-      totalRowsMerged: totalRows,
-      contractsProcessed: t.completed,
-      contractsFailed: t.refused + t.unsupported + t.incomplete + t.failed,
-      host: hostname(),
-      errorMessage,
+  if (!dailyRecordedItself) {
+    await writeRunRecord(runRecordFor({
+      mode: opts.mode, startedAt, completedAt, exitCode, totalRows, summary, errorMessage,
       chainsProcessed: networks.map((n) => n.chainId).join(","),
-      capturesPlanned: t.planned,
-      capturesOk: t.completed,
-      // A run that finished with failed captures did NOT succeed, whatever its exit code, and this
-      // column is where that is queryable. A count that appears only in console output does not
-      // exist.
-      capturesFailed: t.refused + t.unsupported + t.incomplete + t.failed,
-      pipelineVersion: CONFIG.PIPELINE_VERSION,
-      // Plan task 11. The run record now carries the same typed outcome the exit code was
-      // computed from, so `PipelineRuns` reconciles exactly to child outcomes instead of to two
-      // numbers that were incremented separately from them.
-      executionStatus: executionStatusOf(exitCode, summary),
-      unitsPlanned: t.planned,
-      unitsAttempted: t.attempted,
-      unitsCompleted: t.completed,
-      unitsNoop: t.noop,
-      unitsRefused: t.refused,
-      unitsUnsupported: t.unsupported,
-      unitsFailed: t.incomplete + t.failed,
-      outcomeCountsByGrain: summary.countsByGrainJson(),
-      releaseSha: CONFIG.RELEASE_SHA,
-      planHash: CONFIG.PLAN_HASH,
-    });
-  } catch (e: any) {
-    log.warn(`Failed to record PipelineRun: ${e.message}`);
+    }));
   }
 
   // Plan task 10, first half: every nonzero exit reaches Slack. A globally refused run used to
   // exit 0 and therefore never alerted, which is how a scheduled workflow could turn green while
-  // ingesting nothing.
-  if (exitCode !== 0) {
+  // ingesting nothing. A daily run has sent its own alert already, once, when it stopped.
+  if (exitCode !== 0 && !dailyRecordedItself) {
     await alertFailure(
       RUN_ID, opts.mode, exitCode,
       errorMessage ?? `${t.refused + t.unsupported + t.incomplete + t.failed} unit(s) did not complete`,

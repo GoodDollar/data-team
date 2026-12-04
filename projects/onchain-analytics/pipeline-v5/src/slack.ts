@@ -147,6 +147,113 @@ export async function alertCounterMismatch(
   });
 }
 
+/** One problem as the stop alert shows it. Empty fields are written as a dash. */
+export interface StoppedProblem {
+  category: string;
+  step: string | null;
+  /** The chain's name, for example CELO. */
+  chain: string | null;
+  /** The contract address in full. */
+  contract: string | null;
+  /** The blocks as `a..b`. */
+  blocks: string | null;
+  source: string | null;
+  error: string;
+}
+
+/** Slack refuses a section block over 3,000 characters; the alert stays under this. */
+const STOP_ALERT_LIMIT = 2_900;
+/** Characters of one problem's error kept in the alert. The full text is in PipelineRuns. */
+const STOP_ALERT_ERROR_CHARS = 600;
+
+/** "none", "15 min", "15 and 45 min", "2, 3 and 4 min". */
+function waitedText(minutes: number[]): string {
+  if (minutes.length === 0) return "none";
+  if (minutes.length === 1) return `${minutes[0]} min`;
+  return `${minutes.slice(0, -1).join(", ")} and ${minutes[minutes.length - 1]} min`;
+}
+
+/**
+ * The one alert of a daily run that has stopped failing: after the last retry, on a persistent or
+ * unrecognised problem, or because no time was left for another retry. It replaces the general
+ * failure alert for a daily run and lists every problem of the last attempt with its step, chain,
+ * contract, blocks, source and category, up to 600 characters of each error. Nothing is sent
+ * before the run has stopped; a run that succeeds after a retry sends none.
+ */
+export async function alertRunStopped(args: {
+  runId: string;
+  exitCode: number;
+  attempt: number;
+  maxAttempts: number;
+  waitedMinutes: number[];
+  stopped: string;
+  problems: StoppedProblem[];
+}): Promise<void> {
+  const dash = (v: string | null) => (v === null || v === "" ? "-" : v);
+  const head = [
+    `:rotating_light: *Daily run failed* (exit ${args.exitCode}, run ${args.runId})`,
+    `Attempts: ${args.attempt} of ${args.maxAttempts} (waited ${waitedText(args.waitedMinutes)}). Stopped: ${args.stopped}`,
+    `Problems in the last attempt (${args.problems.length}):`,
+  ];
+  const foot = `Full text: PipelineRuns.error_message for run ${args.runId}, and the run log.`;
+
+  // Fill the lines until the section is full, keeping room for the "and k more" line and the footer.
+  const reserve = 40;
+  let used = [...head, foot].reduce((n, l) => n + l.length + 1, 0);
+  const lines: string[] = [];
+  for (const p of args.problems) {
+    const line =
+      `- [${p.category}] ${dash(p.step)} ${dash(p.chain)} ${dash(p.contract)} blocks ${dash(p.blocks)} ` +
+      `via ${dash(p.source)}: ${p.error.slice(0, STOP_ALERT_ERROR_CHARS)}`;
+    if (used + line.length + 1 > STOP_ALERT_LIMIT - reserve) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (lines.length < args.problems.length) lines.push(`... and ${args.problems.length - lines.length} more`);
+
+  const headline = head[0];
+  await postToSlack({
+    text: headline,
+    blocks: [{ type: "section", text: { type: "mrkdwn", text: [...head, ...lines, foot].join("\n") } }],
+  });
+}
+
+/**
+ * A save found stored rows that the chain now reports in a different block. The save is insert-only,
+ * so those rows kept the block facts they were first written with, and the day is not failed for it:
+ * this one line per run is what makes the trade-off visible. Lists chain, contract and how many rows.
+ */
+export async function alertReorgSuspected(
+  runId: string,
+  suspects: { chain: string; contract: string; logs: number; transactions: number }[]
+): Promise<void> {
+  const headline = `:warning: Reorganisation suspected: stored rows disagree with the chain`;
+  const lines = suspects.map((s) => {
+    const parts = [
+      s.logs > 0 ? `${s.logs} log row(s)` : null,
+      s.transactions > 0 ? `${s.transactions} transaction(s)` : null,
+    ].filter((p): p is string => p !== null);
+    return `${s.chain} ${s.contract}: ${parts.join(", ")}`;
+  });
+  await postToSlack({
+    text: headline,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: [
+            headline,
+            `Run ${runId}`,
+            ...lines,
+            `The save is insert-only, so stored rows kept their first block facts; check those blocks on chain`,
+          ].join("\n"),
+        },
+      },
+    ],
+  });
+}
+
 export async function alertStaleness(
   tableId: string,
   network: string,
