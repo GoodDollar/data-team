@@ -15,8 +15,8 @@
  * asked. Four real claims are absent from the warehouse, on three days that carried no duplicates
  * at all. The predecessor flushed a fixed 1,000-row batch with no regard for block boundaries, so
  * a run that ended mid-stream left its final block PARTIALLY written, and the next run resumed at
- * MAX(block_number) + 1 and never looked at that block again. Buffers now flush on a block
- * boundary, so a write never splits a block in the first place.
+ * MAX(block_number) + 1 and never looked at that block again. A chain now saves between chunks,
+ * which are block ranges, so a write never splits a block in the first place.
  *
  * THE HOLE THE WATERMARK CANNOT SEE, which is the one this rewrite closes. A failed chunk was
  * recorded and the loop CONTINUED; later chunks were written during the fetch; the throw came
@@ -45,16 +45,16 @@ import { projectChunk, projectFetchResult, unionRange } from "./batch.js";
 import { windowForRows, widen, utcDayOf, windowsForDays } from "./window.js";
 import {
   ensureInfraTables, stageAndMerge, recordCoverage, getMaxBlockTimestamp, setCaptureAssurance,
-  duplicateReport,
+  duplicateReport, mergeKeyOf,
 } from "./bq.js";
-import { loadCoverage, computeResumePoint } from "./coverage.js";
+import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./coverage.js";
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
   PipelineOpts, PipelineResult, CaptureTarget, CoverageRecord, FetchResult, NetworkConfig,
-  MergeWindow, ChunkResult, EraMapEntry,
+  MergeWindow, ChunkResult, EraMapEntry, Assurance,
 } from "./types.js";
 
 export class IncompleteFetchError extends Error {}
@@ -220,6 +220,15 @@ async function recordCapabilityGap(network: NetworkConfig, reason: string): Prom
 }
 
 /**
+ * Whether a run starts each capture from the coverage ledger: no explicit --from, and not a
+ * backfill (which starts at the contract's creation block). The same condition `prepareTarget`
+ * branches on, so a chain loads the ledger exactly when its targets are going to need it.
+ */
+function resumesFromLedger(opts: PipelineOpts): boolean {
+  return opts.fromBlock === undefined && opts.mode !== "backfill";
+}
+
+/**
  * Ingest one contract on one chain. Throws on an incomplete fetch rather than recording a
  * success, because a partial range recorded as a success is precisely how a gap becomes permanent.
  *
@@ -247,10 +256,17 @@ async function recordCapabilityGap(network: NetworkConfig, reason: string): Prom
  * many prepared targets share one batched read while each still decides its own range and writes
  * its own verdict. A target refused here never reaches the read at all, so a declined contract
  * costs nothing and still leaves the two coverage rows that say it was declined.
+ *
+ * THE LEDGER IS HANDED IN, NOT READ HERE. A run that resumes from coverage reads it once for the
+ * whole chain (`captureChain`, `loadChainCoverage`) and passes each target its own group, so this
+ * function never queries the ledger. There is no per-contract fallback: a caller that needs the
+ * ledger and did not load it gets a throw, because a silent fallback is the 53 statements a day
+ * this replaced.
  */
 async function prepareTarget(
   target: CaptureTarget,
-  opts: PipelineOpts
+  opts: PipelineOpts,
+  captures?: CaptureInterval[]
 ): Promise<{ sink: CaptureSink } | { outcomes: UnitOutcome[] }> {
   const { network } = target;
   const startedAt = nowIso();
@@ -263,7 +279,12 @@ async function prepareTarget(
   } else if (opts.mode === "backfill") {
     fromBlock = target.firstBlock;
   } else {
-    const captures = await loadCoverage(target.chainId, RAW_LOGS_TABLE, target.address);
+    if (captures === undefined) {
+      throw new Error(
+        `COVERAGE_NOT_LOADED: ${label} resumes from the coverage ledger in ${opts.mode} mode, and no ` +
+        `ledger was handed in. The ledger is read once per chain by the caller, never per contract.`
+      );
+    }
     const resume = computeResumePoint(captures, target.firstBlock);
     fromBlock = resume.resumeAt;
     log.info(`Resume ${label} at ${fromBlock}: ${resume.reason}`, {
@@ -371,7 +392,208 @@ interface PreparedCapture {
 }
 
 /**
- * One target's share of a capture: its buffers, its counters, and its own verdict at the end.
+ * What a chain's saves did with one capture's rows: the figures that used to be counters inside
+ * each sink, now reported per capture_id by the chain writer because one save carries every
+ * contract's rows. The save is insert-only, so a row offered to it is either inserted or skipped
+ * as already present. Nothing is ever updated, and the coverage rows' rows_updated is written 0.
+ */
+export interface SaveCounts {
+  inserted: number;
+  skipped: number;
+  distinctOffered: number;
+  reorgSuspects: number;
+  txInserted: number;
+  txSkipped: number;
+  txReorgSuspects: number;
+}
+
+const noCounts = (): SaveCounts => ({
+  inserted: 0, skipped: 0, distinctOffered: 0, reorgSuspects: 0,
+  txInserted: 0, txSkipped: 0, txReorgSuspects: 0,
+});
+
+/**
+ * What one capture earned once its range was read: the verdict, before anything is recorded or
+ * graded. `verdict` produces it and `record` turns it into the two coverage rows, with the chain
+ * writer's counts for the capture in between.
+ */
+interface CaptureVerdict {
+  fetch: FetchResult;
+  status: string;
+  txStatus: string;
+  assurance: Assurance;
+  confirmationResult: string;
+  confirmingSourceId: string | null;
+  unconfirmed: string[];
+  rollbackHeld: FetchResult["rollbackGuards"];
+  evidenceGrades: string[];
+}
+
+/**
+ * The chain's one writer: every contract's rows go in, and one save per table comes out.
+ *
+ * WHY THE WRITER IS THE CHAIN'S AND NOT THE CONTRACT'S. Each contract used to save its own rows,
+ * so a normal Celo day was 16 to 23 saves into RawLogs and as many into Transactions, each one a
+ * MERGE, two counts and a reorg join over the same day of the table. BigQuery bills at least 10 MB
+ * per table per statement, so the number of statements is the cost. Now `offer` collects what each
+ * sink built from its own projected chunk (its own capture_id, unchanged) and `save` writes it all
+ * at once: one `stageAndMerge` for RawLogs and one for Transactions.
+ *
+ * WHEN IT SAVES is the caller's decision (`captureBatch`): between chunks once `size()` reaches
+ * CHUNK_SIZE_TARGET, and once more when the read ends, complete or stopped at a failure. A chunk
+ * is a block range, so a save between chunks never splits a block.
+ *
+ * A SHARED TRANSACTION is offered once. Several contracts' logs can point at one transaction and
+ * Transactions has no contract column, so the writer keeps the FIRST offered row per key. Sinks
+ * are offered in address order (targetsFor sorts), so the stored row carries the capture_id of the
+ * lowest address that pointed at it, which is the contract whose flush stored it before.
+ *
+ * PER-CONTRACT COUNTS COME FROM THE KEYS, because a GROUP BY capture_id cannot attribute a shared
+ * transaction. `stageAndMerge` returns the keys already stored and the keys flagged as reorg
+ * suspects; a contract's inserted is its distinct offered keys not already stored, its skipped the
+ * ones that were, its reorg suspects the ones flagged. A shared transaction counts for every
+ * contract that pointed at it, which is what a Transactions coverage row means: transactions this
+ * contract's logs point at, and what the save did with them.
+ *
+ * THE WINDOW IS COMPUTED HERE, FROM THE ROWS THEMSELVES, and this is the only place in the system
+ * where that can happen. L0-9: the predicate on the MERGE target has to be a LITERAL, because a
+ * subquery in the ON clause is refused by BigQuery outright and a predicate correlated to the
+ * source row is refused by the partition guard. The timestamps come from the rows, each of which
+ * carries the block timestamp its reader returned, and block_timestamp is NOT NULL, so the window
+ * is undefined only when there is nothing to write.
+ *
+ * Exported because the previous-day re-scan saves through the same writer.
+ */
+export function makeChainWriter(network: NetworkConfig) {
+  interface Offer { captureId: string; logs: Record<string, any>[]; txs: Record<string, any>[] }
+  let offers: Offer[] = [];
+  let logRows = 0;
+  // The widest window any save of this chain actually wrote under, kept so the grades can be
+  // applied afterwards over exactly the partitions the rows landed in and no more.
+  let written: MergeWindow | null = null;
+  const counts = new Map<string, SaveCounts>();
+
+  const countsFor = (captureId: string): SaveCounts => {
+    let c = counts.get(captureId);
+    if (!c) { c = noCounts(); counts.set(captureId, c); }
+    return c;
+  };
+
+  /** The distinct keys one table's rows carry, per capture, in offer order. */
+  const keysByCapture = (tableId: string, rowsOf: (o: Offer) => Record<string, any>[], batch: Offer[]) => {
+    const out = new Map<string, Set<string>>();
+    for (const o of batch) {
+      const keys = out.get(o.captureId) ?? new Set<string>();
+      for (const r of rowsOf(o)) keys.add(mergeKeyOf(tableId, r));
+      out.set(o.captureId, keys);
+    }
+    return out;
+  };
+
+  /**
+   * The aggregate stays the truth: the table's matched count after the MERGE minus before. A gap
+   * between it and what the keys say was inserted has two causes: another writer touched the same
+   * keys in between, or the window already held a key twice (the count before is of distinct
+   * keys, the count after is of rows). It is logged and not failed, because the duplicate check at
+   * the end of the chain's save is the guard and it fails the run when a duplicate results.
+   */
+  const checkAggregate = (tableId: string, r: Awaited<ReturnType<typeof stageAndMerge>>) => {
+    const expected = r.distinct - r.presentKeys.size;
+    if (r.inserted !== expected) {
+      log.error(
+        `INSERT_COUNT_MISMATCH: the save into ${tableId} on ${network.name} measured ${r.inserted} ` +
+        `row(s) inserted, and its keys say ${expected}. Either another writer touched these keys ` +
+        `during the save, or a key was already stored twice in the window (the count before the ` +
+        `MERGE is of distinct keys, the count after is of rows). The duplicate check at the end of ` +
+        `the chain's save decides whether any harm was done.`,
+        { tableId, measured: r.inserted, fromKeys: expected, distinct: r.distinct, present: r.presentKeys.size },
+      );
+    }
+  };
+
+  return {
+    /** Take one capture's rows for one chunk. Nothing is written until `save`. */
+    offer(captureId: string, logs: Record<string, any>[], txs: Record<string, any>[]): void {
+      if (logs.length === 0 && txs.length === 0) return;
+      offers.push({ captureId, logs, txs });
+      logRows += logs.length;
+    },
+
+    /** RawLogs rows held and not yet saved. */
+    size: (): number => logRows,
+
+    /** What the saves so far did with one capture's rows. Zeros for a capture that offered none. */
+    countsFor,
+
+    /** The widest window any save wrote under, or null when nothing was saved. */
+    writtenWindow: (): MergeWindow | null => written,
+
+    /**
+     * Save everything offered: one statement set per table. Errors come out as `SAVE_FAILED`, and
+     * the counts of what an earlier save of this chain already inserted stay readable, so a capture
+     * that throws can still say how many rows it had inserted so far.
+     */
+    async save(): Promise<void> {
+      if (offers.length === 0) return;
+      const batch = offers;
+      offers = [];
+      logRows = 0;
+
+      try {
+        const logs = batch.flatMap((o) => o.logs);
+        if (logs.length > 0) {
+          const logKeys = keysByCapture(RAW_LOGS_TABLE, (o) => o.logs, batch);
+          const w = windowForRows(logs, CONFIG.MERGE_PADDING_DAYS);
+          if (w === null) throw new Error("L0_9: rows to write but no window could be derived");
+          written = widen(written, w);
+          recordSavedDays(RAW_LOGS_TABLE, network.chainId, network.name, logs);
+          const r = await stageAndMerge(RAW_LOGS_TABLE, logs, RAW_LOGS_SCHEMA, RUN_ID, w);
+          checkAggregate(RAW_LOGS_TABLE, r);
+          for (const [captureId, keys] of logKeys) {
+            const c = countsFor(captureId);
+            c.distinctOffered += keys.size;
+            for (const k of keys) {
+              if (r.presentKeys.has(k)) c.skipped += 1; else c.inserted += 1;
+              if (r.reorgKeys.has(k)) c.reorgSuspects += 1;
+            }
+          }
+        }
+
+        // The first offered row per transaction key. A repeat is another contract's log pointing at
+        // the same transaction, and it is counted below but never stored a second time.
+        const txByKey = new Map<string, Record<string, any>>();
+        for (const o of batch) {
+          for (const r of o.txs) {
+            const k = mergeKeyOf(TRANSACTIONS_TABLE, r);
+            if (!txByKey.has(k)) txByKey.set(k, r);
+          }
+        }
+        const txs = [...txByKey.values()];
+        if (txs.length > 0) {
+          const txKeys = keysByCapture(TRANSACTIONS_TABLE, (o) => o.txs, batch);
+          const w = windowForRows(txs, CONFIG.MERGE_PADDING_DAYS);
+          if (w === null) throw new Error("L0_9: transactions to write but no window could be derived");
+          written = widen(written, w);
+          recordSavedDays(TRANSACTIONS_TABLE, network.chainId, network.name, txs);
+          const r = await stageAndMerge(TRANSACTIONS_TABLE, txs, TRANSACTIONS_SCHEMA, RUN_ID, w);
+          checkAggregate(TRANSACTIONS_TABLE, r);
+          for (const [captureId, keys] of txKeys) {
+            const c = countsFor(captureId);
+            for (const k of keys) {
+              if (r.presentKeys.has(k)) c.txSkipped += 1; else c.txInserted += 1;
+              if (r.reorgKeys.has(k)) c.txReorgSuspects += 1;
+            }
+          }
+        }
+      } catch (e: any) {
+        throw new Error(`SAVE_FAILED: ${String(e?.message ?? e)}`);
+      }
+    },
+  };
+}
+
+/**
+ * One target's share of a capture: its counters, and its own verdict at the end.
  *
  * WHY THIS IS AN OBJECT NOW. It used to be a page of local variables inside `processTarget`,
  * which was fine while one target owned one fetch. Closing H2 means ONE fetch feeds MANY targets,
@@ -379,65 +601,18 @@ interface PreparedCapture {
  * keeps a single capture implementation: the single-target path and the batched path run this
  * same code, so a fix to one cannot leave the other behind -- which is the defect the previous
  * repair path shipped, sixty-five lines duplicated almost verbatim.
+ *
+ * IT DOES NOT SAVE. A sink builds its rows from its own projected chunk and hands them back; the
+ * chain's writer (`makeChainWriter`) saves every sink's rows together and reports each capture's
+ * counts. A sink reaches its verdict, and only then, with the counts, writes its coverage rows.
  */
 function makeSink(p: PreparedCapture) {
   const { target, network, captureId, fromBlock, toBlock, startedAt, label, eras } = p;
 
-  let logBuffer: Record<string, any>[] = [];
-  let txBuffer: Record<string, any>[] = [];
-  let lastBlockInBuffer = -1;
-  // The save is insert-only, so a row offered to it is either inserted or skipped as already
-  // present. Nothing is ever updated, and the coverage rows' rows_updated is written 0.
-  let inserted = 0;
-  let skipped = 0;
-  let distinctOffered = 0;
-  let reorgSuspects = 0;
-  let txInserted = 0;
-  let txSkipped = 0;
-  let txReorgSuspects = 0;
   let missingTx = 0;
   let logsSeen = 0;
   const emptyChunks: [number, number][] = [];
   const ingestedAt = nowIso();
-  // The widest window any flush of this capture actually wrote under, kept so the grade can be
-  // applied afterwards over exactly the partitions the rows landed in and no more.
-  let writtenWindow: MergeWindow | null = null;
-
-  /**
-   * Write what is buffered.
-   *
-   * THE WINDOW IS COMPUTED HERE, FROM THE ROWS THEMSELVES, and this is the only place in the
-   * system where that can happen. L0-9: the predicate on the MERGE target has to be a LITERAL,
-   * because a subquery in the ON clause is refused by BigQuery outright and a predicate correlated
-   * to the source row is refused by the partition guard. The timestamps come from the rows, each
-   * of which carries the block timestamp its reader returned, and block_timestamp is NOT NULL, so
-   * the window is undefined only when there is nothing to write.
-   */
-  const flush = async () => {
-    if (logBuffer.length > 0) {
-      const w = windowForRows(logBuffer, CONFIG.MERGE_PADDING_DAYS);
-      if (w === null) throw new Error("L0_9: rows to write but no window could be derived");
-      writtenWindow = widen(writtenWindow, w);
-      recordSavedDays(RAW_LOGS_TABLE, target.chainId, network.name, logBuffer);
-      const r = await stageAndMerge(RAW_LOGS_TABLE, logBuffer, RAW_LOGS_SCHEMA, RUN_ID, w);
-      inserted += r.inserted;
-      skipped += r.skipped;
-      distinctOffered += r.distinct;
-      reorgSuspects += r.reorgSuspects;
-      logBuffer = [];
-    }
-    if (txBuffer.length > 0) {
-      const w = windowForRows(txBuffer, CONFIG.MERGE_PADDING_DAYS);
-      if (w === null) throw new Error("L0_9: transactions to write but no window could be derived");
-      writtenWindow = widen(writtenWindow, w);
-      recordSavedDays(TRANSACTIONS_TABLE, target.chainId, network.name, txBuffer);
-      const r = await stageAndMerge(TRANSACTIONS_TABLE, txBuffer, TRANSACTIONS_SCHEMA, RUN_ID, w);
-      txInserted += r.inserted;
-      txSkipped += r.skipped;
-      txReorgSuspects += r.reorgSuspects;
-      txBuffer = [];
-    }
-  };
 
   return {
     member: { address: target.address.toLowerCase(), fromBlock, toBlock },
@@ -446,16 +621,19 @@ function makeSink(p: PreparedCapture) {
     /** Per-member figures the batched FetchResult cannot carry, because they are per address. */
     tally: () => ({ logsSeen, emptyChunks }),
 
-    /** Consume one chunk ALREADY PROJECTED onto this target. */
-    accept: async (chunk: ChunkResult) => {
+    /**
+     * Consume one chunk ALREADY PROJECTED onto this target, and return the rows it produced. The
+     * caller offers them to the chain's writer.
+     */
+    accept: (chunk: ChunkResult): { logs: Record<string, any>[]; txs: Record<string, any>[] } => {
       const ctx = {
         chainId: target.chainId,
         captureId, runId: RUN_ID,
         sourceKind: chunk.sourceKind, sourceId: chunk.sourceId,
         // Provisional. The final grade is decided once the whole range is known, because a grade
         // is a property of the capture and not of one chunk, and `setCaptureAssurance` writes it
-        // onto the rows this capture inserted once the range is settled. The insert-only MERGE
-        // never rewrites a stored row's grade.
+        // onto the rows of the captures that earned it once the range is settled. The insert-only
+        // MERGE never rewrites a stored row's grade.
         assurance: "C" as const,
         headAtCapture: chunk.archiveHeight,
         ingestedAt,
@@ -469,21 +647,8 @@ function makeSink(p: PreparedCapture) {
       const logs = rawLogRows(chunk, ctx, eras);
       const txs = transactionRows(chunk, ctx);
       missingTx += missingTransactionCount(chunk, txs.length);
-
-      // Readers return logs in block order. Flushing only when the incoming row belongs to a
-      // LATER block than anything buffered guarantees a write never splits a block, which is the
-      // property the resume point depends on.
-      for (const row of logs) {
-        if (logBuffer.length >= CONFIG.CHUNK_SIZE_TARGET && row.block_number > lastBlockInBuffer) {
-          await flush();
-        }
-        logBuffer.push(row);
-        if (row.block_number > lastBlockInBuffer) lastBlockInBuffer = row.block_number;
-      }
-      txBuffer.push(...txs);
+      return { logs, txs };
     },
-
-    flush,
 
     /**
      * Record that the capture threw part way.
@@ -492,12 +657,12 @@ function makeSink(p: PreparedCapture) {
      * exist for the range that produced them. That is the one state L0-8 exists to prevent: data
      * present, and nothing recording that anybody looked. A live run found this by failing here.
      */
-    recordThrow: async (e: any) => {
+    recordThrow: async (e: any, counts: SaveCounts) => {
       const failed = baseCoverage(target, captureId, fromBlock, toBlock, startedAt);
       failed.status = "incomplete";
-      failed.rowsInserted = inserted;
+      failed.rowsInserted = counts.inserted;
       failed.rowsUpdated = 0;
-      failed.rowsMerged = distinctOffered;
+      failed.rowsMerged = counts.distinctOffered;
       failed.sourceKind = readerFor(network).kind === "index" ? "index" : "rpc";
       failed.sourceId = readerFor(network).id;
       failed.errorMessage =
@@ -510,8 +675,11 @@ function makeSink(p: PreparedCapture) {
       }
     },
 
-    /** Write this target's two coverage rows and return its two outcomes. */
-    finish: async (fetch: FetchResult): Promise<UnitOutcome[]> => {
+    /**
+     * Decide this target's verdict and grade, and write nothing. The chain raises the grades of
+     * every capture together afterwards, and then each target records itself.
+     */
+    verdict: async (fetch: FetchResult): Promise<CaptureVerdict> => {
       // ------------------------------------------- every empty chunk is a negative to confirm
       const unconfirmed: string[] = [];
       let confirmationResult = "unavailable";
@@ -592,21 +760,21 @@ function makeSink(p: PreparedCapture) {
       const assurance = gradeCapture(network, fetch, confirmationResult);
 
       // The rows were written with the conservative provisional grade C, because a grade is a
-      // property of the whole capture and is not known while the rows are streaming. Correct them
-      // now that the range is settled. Without this the ledger and the rows disagree, which a live
-      // run produced: a capture recorded as grade A over rows that every one of them said were C.
-      if (assurance !== "C" && writtenWindow !== null) {
-        try {
-          await setCaptureAssurance(RAW_LOGS_TABLE, captureId, assurance, writtenWindow);
-          await setCaptureAssurance(TRANSACTIONS_TABLE, captureId, assurance, writtenWindow);
-        } catch (e: any) {
-          // Leaving C in place under-claims, which is the only safe direction for this to be wrong.
-          log.error(
-            `Could not raise the assurance grade on the rows of ${captureId} to ${assurance}: ${e.message}. ` +
-            `They keep the conservative grade C while the coverage row carries ${assurance}.`
-          );
-        }
-      }
+      // property of the whole capture and is not known while the rows are streaming. The chain
+      // raises them once the range is settled (`captureBatch`), one UPDATE per grade per table.
+      return {
+        fetch, status, txStatus, assurance, confirmationResult, confirmingSourceId,
+        unconfirmed, rollbackHeld, evidenceGrades,
+      };
+    },
+
+    /** Write this target's two coverage rows and return its two outcomes. */
+    record: async (v: CaptureVerdict, counts: SaveCounts): Promise<UnitOutcome[]> => {
+      const {
+        fetch, status, txStatus, assurance, confirmationResult, confirmingSourceId,
+        unconfirmed, rollbackHeld, evidenceGrades,
+      } = v;
+      const { inserted, skipped, distinctOffered, reorgSuspects, txInserted, txSkipped, txReorgSuspects } = counts;
 
       const notes = [...fetch.errors, ...unconfirmed];
       if (reorgSuspects > 0) {
@@ -782,20 +950,32 @@ async function captureBatch(
     { mode: opts.mode, reader: readerFor(network).id, addresses: addresses.length }
   );
 
+  // The chain's one writer. Every sink hands its rows to it and it saves once per table, so the
+  // saves are made here, one at a time, never in parallel: two concurrent MERGEs into one table is
+  // finding C1, and it is still open, so this loop must not be the thing that starts producing it.
+  const writer = makeChainWriter(network);
+
   let fetch: FetchResult;
   try {
     fetch = await fetchRange(network, addresses, span.fromBlock, span.toBlock, async (chunk) => {
       chunkRanges.push([chunk.fromBlock, chunk.toBlock]);
-      // Sequentially, never in parallel. Two concurrent MERGEs into one table is finding C1, and
-      // it is still open, so this loop must not be the thing that starts producing it.
-      for (const s of sinks) await s.accept(projectChunk(chunk, s.member));
+      // Sink by sink, in address order. Rows from different contracts are therefore not in block
+      // order inside the writer, which is why a save happens only between chunks: a chunk is a
+      // block range, so the end of one is always a block boundary and a save never splits a block.
+      for (const s of sinks) {
+        const { logs, txs } = s.accept(projectChunk(chunk, s.member));
+        writer.offer(s.captureId, logs, txs);
+      }
+      if (writer.size() >= CONFIG.CHUNK_SIZE_TARGET) await writer.save();
     });
-    for (const s of sinks) await s.flush();
+    // What is left, whether the read finished or stopped at a failed chunk: the rows before the
+    // failure are written, and the coverage rows below say the range was not completed.
+    await writer.save();
   } catch (e: any) {
     // The batched read failed, so EVERY member of it is incomplete. Recording the failure against
     // only the member being written when it threw would leave the others with rows in the table
-    // and no coverage row saying anybody looked.
-    for (const s of sinks) await s.recordThrow(e);
+    // and no coverage row saying anybody looked. Each carries the rows it had inserted so far.
+    for (const s of sinks) await s.recordThrow(e, writer.countsFor(s.captureId));
     throw e;
   }
 
@@ -806,16 +986,64 @@ async function captureBatch(
     if (!chunkRanges.some(([x, y]) => x === a && y === b)) chunkRanges.push([a, b]);
   }
 
+  const failedUnit = (s: CaptureSink, e: any): UnitOutcome[] => [unit(
+    e instanceof IncompleteFetchError ? "incomplete" : "failed",
+    RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
+    { chainId: network.chainId, address: s.member.address },
+  )];
+
+  // EACH SINK IN TURN: its verdict, then its coverage rows straight away. A verdict can run a
+  // confirmation of its empty chunks, which is a network probe and can take long, and the rows of
+  // every contract are already saved by now. If the process dies during one contract's
+  // confirmation, the contracts before it have their coverage rows, so no saved rows are left
+  // with nothing recording that anybody looked. Deciding every verdict first and recording after
+  // would leave all of them unrecorded for the whole confirmation phase.
+  const graded: { grade: string; captureId: string }[] = [];
   for (const s of sinks) {
     const mine = projectFetchResult(fetch, s.member, chunkRanges, s.tally());
+    let verdict: CaptureVerdict;
     try {
-      results.set(s.member.address, await s.finish(mine));
+      verdict = await s.verdict(mine);
     } catch (e: any) {
-      results.set(s.member.address, [unit(
-        e instanceof IncompleteFetchError ? "incomplete" : "failed",
-        RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
-        { chainId: network.chainId, address: s.member.address },
-      )]);
+      results.set(s.member.address, failedUnit(s, e));
+      continue;
+    }
+    if (verdict.assurance !== "C") graded.push({ grade: verdict.assurance, captureId: s.captureId });
+    try {
+      results.set(s.member.address, await s.record(verdict, writer.countsFor(s.captureId)));
+    } catch (e: any) {
+      results.set(s.member.address, failedUnit(s, e));
+    }
+  }
+
+  // The rows were written with the conservative provisional grade C, because a grade is a
+  // property of the whole capture and is not known while the rows are streaming. Correct them now
+  // that every range is settled, or the ledger and the rows disagree, which a live run produced: a
+  // capture recorded as grade A over rows that every one of them said were C.
+  //
+  // THIS COMES AFTER THE COVERAGE ROWS, so between a contract's coverage row and this UPDATE its
+  // rows say C while the ledger says the higher grade. That is the under-claiming direction, the
+  // same state a failed UPDATE already leaves, and it lasts only until the UPDATE below.
+  //
+  // ONE UPDATE PER GRADE PER TABLE, naming every capture that earned it, over the widest window
+  // the chain wrote under. It used to be two per contract.
+  const window = writer.writtenWindow();
+  if (window !== null) {
+    const byGrade = new Map<string, string[]>();
+    for (const { grade, captureId } of graded) byGrade.set(grade, [...(byGrade.get(grade) ?? []), captureId]);
+    for (const [grade, captureIds] of byGrade) {
+      try {
+        await setCaptureAssurance(RAW_LOGS_TABLE, captureIds, grade, window);
+        await setCaptureAssurance(TRANSACTIONS_TABLE, captureIds, grade, window);
+      } catch (e: any) {
+        // Leaving C in place under-claims, which is the only safe direction for this to be wrong.
+        log.error(
+          `Could not raise the assurance grade on the rows of ${captureIds.length} capture(s) to ` +
+          `${grade}: ${e.message}. They keep the conservative grade C while the coverage rows ` +
+          `carry ${grade}.`,
+          { captures: captureIds }
+        );
+      }
     }
   }
   return results;
@@ -859,9 +1087,29 @@ async function captureChain(
   const outcomes: UnitOutcome[] = [];
   const sinks: CaptureSink[] = [];
 
+  // ONE LEDGER READ FOR THE CHAIN, before any target is prepared, when this run resumes from
+  // coverage. It used to be one per contract. If it fails, every target on the chain fails with
+  // the reason and nothing is read: no range was resolved, so no coverage row is written, and
+  // none is claimed. Other chains carry on.
+  let ledger: Map<string, CaptureInterval[]> | undefined;
+  if (resumesFromLedger(opts)) {
+    try {
+      ledger = await loadChainCoverage(network.chainId, RAW_LOGS_TABLE);
+    } catch (e: any) {
+      log.error(`Could not read the coverage ledger for ${network.name}: ${e.message}`, { targets: targets.length });
+      return targets.map((t) => unit(
+        "failed", RAW_LOGS_TABLE,
+        `${t.contractName} ${t.address} on ${network.name}: COVERAGE_READ_FAILED: ${e.message}`,
+        { chainId: t.chainId, address: t.address },
+      ));
+    }
+  }
+
   for (const target of targets) {
     try {
-      const prepared = await prepareTarget(target, opts);
+      // A contract with no row in the ledger has no coverage, the same answer an empty read gave.
+      const captures = ledger ? (ledger.get(target.address.toLowerCase()) ?? []) : undefined;
+      const prepared = await prepareTarget(target, opts, captures);
       if ("outcomes" in prepared) outcomes.push(...prepared.outcomes);
       else sinks.push(prepared.sink);
     } catch (e: any) {

@@ -57,12 +57,12 @@ The properties below follow from that, and every one of them is load bearing.
 
 | Property | Why |
 | - | - |
-| The write path is a staging table plus an **insert-only** `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions. A key already stored is skipped, never overwritten | Re-running a range is free and changes nothing already stored, which is the precondition for everything else here |
+| The write path is a staging table plus an **insert-only** `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions. A key already stored is skipped, never overwritten. **A chain saves once per table**, after every contract's rows for the chunk are in, and coverage still records each contract on its own | Re-running a range is free and changes nothing already stored, which is the precondition for everything else here. One save per chain rather than one per contract because BigQuery bills at least 10 MB per table per statement, so the number of statements is the cost. Each contract's inserted and skipped counts come from the keys the save reports back, and the coverage ledger is read once per chain in a daily run |
 | Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written: the whole UTC days they fall in, padded one day each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured. A stored row is matched when it sits within 1 to 2 days of the incoming one. The table is partitioned by month, so a day's save reads one monthly partition, two at a month edge, and a write spanning several months reads each of them |
 | Resume comes from the **coverage ledger**, never from `MAX(block_number)` | A watermark meaning "the furthest row I happen to hold" cannot represent a hole, and this pipeline has already created one |
 | A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
 | Each chain's save ends with a **duplicate-key check** over the days it wrote, plus a day either side | BigQuery enforces no unique key, so a duplicate never errors and counts just double. The check counts stored rows against distinct keys in `RawLogs` and `Transactions`. A duplicate fails the run and sends its own Slack alert (`DUPLICATE_KEYS`). A check that cannot run, or that reads no rows, fails the run too (`DUPLICATE_CHECK_FAILED`), and the run's failure alert carries it. It reads only those days, never all history. `repair` runs the same check once, at the end, over every day its re-reads wrote |
-| Buffers flush on a **block boundary** | A write never splits a block in the first place |
+| A save happens **between chunks**, never inside one | A chunk is a block range, so a write never splits a block in the first place. The chain saves once it holds `CHUNK_SIZE_TARGET` log rows (100,000 by default, counted across all its contracts), and once more when the read ends |
 | A chunk that returns nothing is a **negative to confirm**, not a result | An identical repeated log query on these endpoints returned zero seven times in ten one day and three times in ten the day before, with no errors raised |
 | A short collection is a **failure**, not an empty one | HyperSync announces truncation through `nextBlock`. A caller that ignores it reads truncation as absence |
 
@@ -260,6 +260,11 @@ what is missing and claims no coverage, so an empty result over it can be read c
 with no coverage row **was never scanned**, and any model that reads its emptiness as a
 measurement is wrong.
 
+A contract's `Transactions` coverage row counts the transactions that contract's logs point at, and
+what the save did with them. A transaction several contracts' logs point at is stored once in
+`Transactions` and counted on the row of every contract that pointed at it, in `rows_merged` and
+`rows_inserted`.
+
 `IngestionStatus` is no longer written. It recorded one row per contract per run and nothing ever
 read it, so it could not answer the resume question and did not answer any other. Its existing
 rows are left where they are; this program simply no longer adds to them.
@@ -307,6 +312,17 @@ successful production canary.
   ledger saying the range is covered, so no `daily` run or `repair` reads it again. Every affected
   contract then needs an explicit `backfill --chains=.. --addresses=0x.. --from=N --to=N` over the
   range, and `verify`, or a row count against the chain, to confirm the rows came back.
+- **A shared transaction carries the capture_id of the lowest contract address that pointed at
+  it.** `Transactions` has no contract column and stores one row per transaction, so when logs from
+  several contracts point at one transaction the stored row names the capture of the contract with
+  the lowest address, because the chain's save keeps the first row offered and contracts are offered
+  in address order. The other contracts' Transactions coverage rows still count it.
+- **A save is bounded by chunks, not by rows.** The chain saves only between chunks, so one save
+  holds at least one whole chunk however many rows it carries (a Celo chunk is 20,000 blocks), and
+  `CHUNK_SIZE_TARGET` is a threshold rather than a ceiling. The save builds its upload as one
+  string, so a single chunk of very roughly 700,000 or more log rows would exceed the process's
+  string limit (an estimate, not measured; the busiest recorded Celo day was 252,000 logs). For an
+  unusually dense backfill range, lower `CELO_CHUNK_BLOCKS`.
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".

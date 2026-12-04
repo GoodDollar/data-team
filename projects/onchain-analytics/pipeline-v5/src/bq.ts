@@ -152,7 +152,7 @@ function sleep(ms: number): Promise<void> {
 export async function bqQuery(
   sql: string,
   params?: Record<string, any>,
-  types?: Record<string, string>
+  types?: Record<string, string | string[]>
 ): Promise<any[]> {
   let lastErr: any;
   for (let attempt = 1; attempt <= CONFIG.BQ_RETRIES; attempt++) {
@@ -540,6 +540,32 @@ export async function recordCoverage(r: CoverageRecord): Promise<void> {
 // -- Staging + MERGE (the one true write path) --
 
 /**
+ * The merge key of one row, as a string.
+ *
+ * The key is built from the row's own values, and this refuses a mixed case hash rather than
+ * repairing one. By this point normalisation has either happened at the reader boundary or been
+ * skipped, and silently repairing it here would hide the skip. Two spellings of one hash are two
+ * different keys, so the same log lands twice under keys a uniqueness test cannot flag.
+ *
+ * Exported because the save reports its keys back and the chain writer attributes them to the
+ * contract that offered each one. Both sides have to build the key with this one function, with
+ * `String()` on every value, or an INT64 that BigQuery returns as a string would never match.
+ */
+export function mergeKeyOf(tableId: string, r: Record<string, any>): string {
+  const keyCols = MERGE_KEYS[tableId];
+  if (!keyCols) {
+    throw new Error(`MERGE_KEY_UNKNOWN: no merge key is declared for ${tableId}. Declare it in config.ts.`);
+  }
+  return keyCols.map((k) => {
+    const v = r[k];
+    if (typeof v === "string" && /^0x/i.test(v) && v !== v.toLowerCase()) {
+      throw new Error(`MERGE_KEY_CASE: ${tableId}.${k} = ${v} reached the merge key un-normalised`);
+    }
+    return String(v);
+  }).join("|");
+}
+
+/**
  * Write rows into a target table, insert-only and idempotently, under the L0-9 write contract.
  *
  * FIVE properties, each traceable to a defect that actually happened here or to the rule agreed
@@ -579,6 +605,12 @@ export async function recordCoverage(r: CoverageRecord): Promise<void> {
  * Returns the real split between rows inserted and rows skipped as already present, measured
  * against the table, not the row count handed in. Reporting rows.length as "merged" says how many
  * were OFFERED and nothing about what the table did with them.
+ *
+ * IT ALSO RETURNS THE KEYS, because a chain saves every contract's rows in one statement and the
+ * split has to be given back per contract. `presentKeys` are the keys already stored inside the
+ * window before the MERGE, `reorgKeys` the ones stored under a different block hash. The caller
+ * attributes them to whoever offered each key; the keys are built by `mergeKeyOf` on both sides,
+ * so a value BigQuery hands back as a string still matches the number that was offered.
  */
 export async function stageAndMerge(
   tableId: string,
@@ -586,26 +618,23 @@ export async function stageAndMerge(
   schema: SchemaField[],
   runId: string,
   window: MergeWindow
-): Promise<{ offered: number; distinct: number; inserted: number; skipped: number; reorgSuspects: number }> {
-  if (rows.length === 0) return { offered: 0, distinct: 0, inserted: 0, skipped: 0, reorgSuspects: 0 };
+): Promise<{
+  offered: number; distinct: number; inserted: number; skipped: number; reorgSuspects: number;
+  presentKeys: Set<string>; reorgKeys: Set<string>;
+}> {
+  if (rows.length === 0) {
+    return {
+      offered: 0, distinct: 0, inserted: 0, skipped: 0, reorgSuspects: 0,
+      presentKeys: new Set(), reorgKeys: new Set(),
+    };
+  }
 
   const keyCols = MERGE_KEYS[tableId];
   if (!keyCols) {
     throw new Error(`MERGE_KEY_UNKNOWN: no merge key is declared for ${tableId}. Declare it in config.ts.`);
   }
 
-  // The key is built from the row's own values, and buildKey refuses a mixed case hash rather
-  // than repairing one. By this point normalisation has either happened at the reader boundary or
-  // been skipped, and silently repairing it here would hide the skip. Two spellings of one hash
-  // are two different keys, so the same log lands twice under keys a uniqueness test cannot flag.
-  const buildKey = (r: Record<string, any>): string =>
-    keyCols.map((k) => {
-      const v = r[k];
-      if (typeof v === "string" && /^0x/i.test(v) && v !== v.toLowerCase()) {
-        throw new Error(`MERGE_KEY_CASE: ${tableId}.${k} = ${v} reached the merge key un-normalised`);
-      }
-      return String(v);
-    }).join("|");
+  const buildKey = (r: Record<string, any>): string => mergeKeyOf(tableId, r);
 
   const byKey = new Map<string, Record<string, any>>();
   for (const r of rows) byKey.set(buildKey(r), r);
@@ -681,6 +710,19 @@ export async function stageAndMerge(
         WHERE ${keyJoin}
       )`;
 
+  // The same question asked before the MERGE, answered with the keys instead of a number: which
+  // of the staged keys are already stored. A chain's save carries every contract's rows, and only
+  // the keys can say which contract's rows were already there. It scans the same columns the
+  // count did, so it bills the same.
+  const keyList = keyCols.map((k) => `T.${k}`).join(", ");
+  const presentSql = `
+    SELECT ${keyList} FROM ${productionRef} T
+    WHERE ${windowPredicate("T", window)}
+      AND EXISTS (
+        SELECT 1 FROM ${stagingRef} S
+        WHERE ${keyJoin}
+      )`;
+
   // C1's control. Two concurrent captures of one range each measured the target before their own
   // MERGE, each matched against a snapshot taken before the other inserted, and both inserted:
   // 149 stored rows over 102 distinct keys, both processes exiting 0. The lease excludes the
@@ -728,17 +770,19 @@ export async function stageAndMerge(
     try { unlinkSync(tmpFile); } catch { /* ignore */ }
     if (loadErr) throw loadErr;
 
-    const before = Number((await bqQuery(matchedSql))[0]?.n ?? 0);
+    const presentKeys = new Set<string>((await bqQuery(presentSql)).map(buildKey));
+    const before = presentKeys.size;
 
     // A key that already exists but now sits under a different block hash is a reorganisation,
     // and it is surfaced as data rather than passed over in silence. The save is insert-only, so
     // the stored row is NOT rewritten: it keeps the block facts it was first written with, and
-    // this count is what tells anyone it may now be wrong. Carries the window for the same reason
+    // these keys are what tell anyone it may now be wrong. Carries the window for the same reason
     // the MERGE does.
+    const reorgKeys = new Set<string>();
     let reorgSuspects = 0;
     if (live.has("block_hash")) {
       const r = await bqQuery(`
-        SELECT COUNT(*) AS n
+        SELECT ${keyList}
         FROM ${productionRef} T
         JOIN ${stagingRef} S
           ON ${onClause}
@@ -746,7 +790,8 @@ export async function stageAndMerge(
           AND S.block_hash IS NOT NULL
           AND T.block_hash != S.block_hash
       `);
-      reorgSuspects = Number(r[0]?.n ?? 0);
+      for (const row of r) reorgKeys.add(buildKey(row));
+      reorgSuspects = reorgKeys.size;
       if (reorgSuspects > 0) {
         log.error(
           `REORG SUSPECTED: ${reorgSuspects} existing row(s) in ${tableId} carry a different ` +
@@ -776,7 +821,10 @@ export async function stageAndMerge(
       tableId, offered: rows.length, distinct: deduped.length, reorgSuspects,
       window: `${window.fromTs} to ${window.toTs}`, partitions: spans,
     });
-    return { offered: rows.length, distinct: deduped.length, inserted, skipped, reorgSuspects };
+    return {
+      offered: rows.length, distinct: deduped.length, inserted, skipped, reorgSuspects,
+      presentKeys, reorgKeys,
+    };
   } finally {
     try {
       await bqQuery(`DROP TABLE IF EXISTS ${stagingRef}`);
@@ -802,13 +850,17 @@ export async function stageAndMerge(
  * recorded a capture as grade A in the ledger while every row it described said C, which is two
  * different answers to one question stored in two places.
  *
+ * ONE STATEMENT PER GRADE, NOT PER CAPTURE. A chain's captures that earned the same grade are
+ * raised together, `capture_id IN UNNEST(@captureIds)`, over the window the chain wrote under. A
+ * statement per contract was up to 46 a day on Celo and each one read capture_id over the window.
+ *
  * THE FAILURE DIRECTION IS DELIBERATE. If this statement fails, the rows keep the conservative C
  * and the coverage row carries the true grade, so the warehouse under-claims rather than over-
  * claims. That is the only safe way for an assurance grade to be wrong.
  */
 export async function setCaptureAssurance(
   tableId: string,
-  captureId: string,
+  captureIds: string[],
   assurance: string,
   window: MergeWindow
 ): Promise<number> {
@@ -816,10 +868,10 @@ export async function setCaptureAssurance(
     `UPDATE ${fullTableName(tableId)} T
      SET assurance = @assurance
      WHERE ${windowPredicate("T", window)}
-       AND T.capture_id = @captureId
+       AND T.capture_id IN UNNEST(@captureIds)
        AND T.assurance != @assurance`,
-    { assurance, captureId },
-    { assurance: "STRING", captureId: "STRING" }
+    { assurance, captureIds },
+    { assurance: "STRING", captureIds: ["STRING"] }
   );
   return rows.length;
 }

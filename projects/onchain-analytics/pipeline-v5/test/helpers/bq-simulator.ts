@@ -49,7 +49,7 @@ export interface SimulatedTable {
 
 export interface SimulatedStatement {
   kind:
-    | "count_matched" | "count_reorg" | "merge" | "drop" | "select_max_ts"
+    | "count_matched" | "select_present_keys" | "select_reorg_keys" | "merge" | "drop" | "select_max_ts"
     | "create_table" | "insert" | "select_coverage" | "duplicate_report" | "update_assurance"
     | "other";
   sql: string;
@@ -212,20 +212,24 @@ export class BigQuerySimulator implements BigQueryClientLike {
       return [[]];
     }
 
-    // `setCaptureAssurance`: raise the grade on the rows ONE capture wrote, inside a window. Modelled
-    // because whether a re-read can raise a stored row's grade depends on exactly this filter
-    // (capture_id), and an unmodelled statement would throw, be caught and logged by the pipeline,
-    // and leave every row at C for a reason that has nothing to do with the code under test.
+    // `setCaptureAssurance`: raise the grade on the rows a SET of captures wrote, inside a window.
+    // Modelled because whether a re-read can raise a stored row's grade depends on exactly this
+    // filter (capture_id), and an unmodelled statement would throw, be caught and logged by the
+    // pipeline, and leave every row at C for a reason that has nothing to do with the code under
+    // test. The capture ids come from the @captureIds array parameter, never from a constant, so a
+    // statement that named the wrong ids would change which rows this raises.
     if (/^\s*UPDATE\s/i.test(sql) && /SET assurance = @assurance/i.test(sql)) {
       this.statements.push({ kind: "update_assurance", sql, params: request.params });
       const target = /UPDATE\s+(\S+)\s+T\b/i.exec(sql);
-      if (!target || !/T\.capture_id = @captureId/.test(sql)) {
+      if (!target || !/T\.capture_id IN UNNEST\(@captureIds\)/.test(sql)) {
         throw new Error(`SIM_UNEXPECTED_ASSURANCE_UPDATE:\n${sql}`);
       }
       const w = BigQuerySimulator.window(sql);
       const p = (request.params ?? {}) as Record<string, any>;
+      if (!Array.isArray(p.captureIds)) throw new Error(`SIM_ASSURANCE_UPDATE_NO_CAPTURE_IDS:\n${sql}`);
+      const ids = new Set<string>(p.captureIds);
       const changed = this.rowsOf(BigQuerySimulator.shortName(target[1])).filter((r) =>
-        this.inWindow(r, w) && r.capture_id === p.captureId && r.assurance !== p.assurance);
+        this.inWindow(r, w) && ids.has(r.capture_id) && r.assurance !== p.assurance);
       for (const r of changed) r.assurance = p.assurance;
       return [[]];
     }
@@ -235,14 +239,22 @@ export class BigQuerySimulator implements BigQueryClientLike {
       return [await this.runMerge(sql)];
     }
 
+    // The matched count AFTER the MERGE: a number, and only a number.
     if (/COUNT\(\*\) AS n/i.test(sql) && /EXISTS\s*\(/i.test(sql)) {
       this.statements.push({ kind: "count_matched", sql });
       return [[{ n: this.countMatched(sql) }]];
     }
 
-    if (/COUNT\(\*\) AS n/i.test(sql) && /block_hash\s*!=/i.test(sql)) {
-      this.statements.push({ kind: "count_reorg", sql });
-      return [[{ n: this.countReorg(sql) }]];
+    // The keys already stored BEFORE the MERGE, one row per stored row that a staged key matches.
+    if (/^\s*SELECT\s+T\.\w+/i.test(sql) && !/COUNT\(\*\)/i.test(sql) && /EXISTS\s*\(/i.test(sql)) {
+      this.statements.push({ kind: "select_present_keys", sql });
+      return [this.presentKeyRows(sql)];
+    }
+
+    // The keys a staged row shares with a stored row under a DIFFERENT block hash.
+    if (/^\s*SELECT\s+T\.\w+/i.test(sql) && !/COUNT\(\*\)/i.test(sql) && /block_hash\s*!=/i.test(sql)) {
+      this.statements.push({ kind: "select_reorg_keys", sql });
+      return [this.reorgKeyRows(sql)];
     }
 
     if (/AS distinct_keys/i.test(sql) && /COUNT\(\*\) OVER \(PARTITION BY/i.test(sql)) {
@@ -258,16 +270,21 @@ export class BigQuerySimulator implements BigQueryClientLike {
     if (/FROM\s+\S*IngestionCoverage\S*\s*\n/i.test(sql) && /capture_id/i.test(sql)) {
       this.statements.push({ kind: "select_coverage", sql, params: request.params });
       const p = (request.params ?? {}) as Record<string, any>;
+      // Whether rows with no contract address are dropped is read from the statement, as the real
+      // engine would: only a statement that says `contract_address IS NOT NULL` drops them.
+      const dropsNullAddress = /contract_address\s+IS\s+NOT\s+NULL/i.test(sql);
       const rows = (this.tables.get("IngestionCoverage")?.rows ?? [])
         .filter((r) =>
           (p.chainId === undefined || Number(r.chain_id) === Number(p.chainId)) &&
           (p.targetTable === undefined || r.target_table === p.targetTable) &&
           (p.address === undefined || String(r.contract_address).toLowerCase() === String(p.address).toLowerCase()) &&
+          (!dropsNullAddress || (r.contract_address !== null && r.contract_address !== undefined)) &&
           r.from_block !== null && r.from_block !== undefined &&
           r.to_block !== null && r.to_block !== undefined)
         .sort((a, b) => Number(a.from_block) - Number(b.from_block))
         .map((r) => ({
           capture_id: r.capture_id, run_id: r.run_id,
+          contract_address: r.contract_address,
           from_block: r.from_block, to_block: r.to_block,
           status: r.status, skipped_ranges: r.skipped_ranges,
           started: r.started_at,
@@ -331,17 +348,49 @@ export class BigQuerySimulator implements BigQueryClientLike {
     return this.rowsOf(target).filter((r) => this.inWindow(r, w) && stagingKeys.has(key(r))).length;
   }
 
-  private countReorg(sql: string): number {
+  /** The column names a `SELECT T.a, T.b FROM` statement returns, in order. */
+  private static selectedColumns(sql: string): string[] {
+    const list = /^\s*SELECT\s+([\s\S]*?)\s+FROM\b/i.exec(sql)?.[1];
+    if (!list) throw new Error(`SIM_NO_SELECT_LIST in:\n${sql}`);
+    return list.split(",").map((c) => c.trim().replace(/^T\./, ""));
+  }
+
+  /**
+   * The key-returning form of the matched statement: each stored row inside the window whose key a
+   * staged row also carries, projected onto the columns the statement selects. The window and the
+   * key join are read from the statement itself, so a statement that lost its window would change
+   * what this returns.
+   */
+  private presentKeyRows(sql: string): Record<string, any>[] {
     const { target, staging } = BigQuerySimulator.tableRefs(sql);
     const keyCols = BigQuerySimulator.keyColumns(sql);
     const w = BigQuerySimulator.window(sql);
+    const cols = BigQuerySimulator.selectedColumns(sql);
+    const key = (r: Record<string, any>) => keyCols.map((k) => String(r[k])).join("|");
+    const stagingKeys = new Set(this.rowsOf(staging).map(key));
+    return this.rowsOf(target)
+      .filter((r) => this.inWindow(r, w) && stagingKeys.has(key(r)))
+      .map((r) => Object.fromEntries(cols.map((c) => [c, r[c]])));
+  }
+
+  /**
+   * The key-returning form of the reorg join: a staged row and a stored row in the window that
+   * share a key, both carry a block hash, and the two hashes differ.
+   */
+  private reorgKeyRows(sql: string): Record<string, any>[] {
+    const { target, staging } = BigQuerySimulator.tableRefs(sql);
+    const keyCols = BigQuerySimulator.keyColumns(sql);
+    const w = BigQuerySimulator.window(sql);
+    const cols = BigQuerySimulator.selectedColumns(sql);
     const key = (r: Record<string, any>) => keyCols.map((k) => String(r[k])).join("|");
     const byKey = new Map(this.rowsOf(staging).map((r) => [key(r), r]));
-    return this.rowsOf(target).filter((t) => {
-      if (!this.inWindow(t, w)) return false;
-      const s = byKey.get(key(t));
-      return !!s && t.block_hash != null && s.block_hash != null && t.block_hash !== s.block_hash;
-    }).length;
+    return this.rowsOf(target)
+      .filter((t) => {
+        if (!this.inWindow(t, w)) return false;
+        const s = byKey.get(key(t));
+        return !!s && t.block_hash != null && s.block_hash != null && t.block_hash !== s.block_hash;
+      })
+      .map((r) => Object.fromEntries(cols.map((c) => [c, r[c]])));
   }
 
   /**
