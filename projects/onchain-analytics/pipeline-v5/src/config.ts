@@ -79,8 +79,15 @@ export const CONFIG = {
   RELEASE_SHA: env("RELEASE_SHA", "") || null,
   PLAN_HASH: env("PLAN_HASH", "") || null,
 
-  /** Rows buffered before a write. Writes are always flushed on a BLOCK boundary regardless. */
-  CHUNK_SIZE_TARGET: envInt("CHUNK_SIZE_TARGET", 50_000),
+  /**
+   * RawLogs rows a chain holds before it saves. The rows are counted per CHAIN, across every
+   * contract in the batched read, and the save happens between chunks, so a save never splits a
+   * block. That makes this a threshold and not a ceiling: a save carries at least one whole chunk,
+   * however many rows it holds, and exceeds the target by up to a chunk's worth. 100,000 puts a
+   * normal Celo day (about 57,000 logs) in one save per table instead of two; the cost is about
+   * 150 MB of rows held in the process (an estimate, not measured).
+   */
+  CHUNK_SIZE_TARGET: envInt("CHUNK_SIZE_TARGET", 100_000),
 
   /**
    * L0-9. Whole UTC days of padding each side of the literal MERGE window.
