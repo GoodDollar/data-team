@@ -187,7 +187,8 @@ raised with the last two options or, for the span, named with `--from` and `--to
 includes Fuse, which is outside the release scope and is reported as unsupported.
 
 Exit codes: `0` everything attempted completed and reconciled, `1` partial, `2` nothing
-succeeded or the arguments were wrong. Every mode fails closed. A run that skipped a chunk, or
+succeeded or the arguments were wrong. For `daily` the exit code is the last attempt's (see
+"Retries" below). Every mode fails closed. A run that skipped a chunk, or
 that found an empty range it could not confirm, does **not** exit zero, and the coverage row it
 leaves behind holds the next run's resume point at or below the gap.
 
@@ -198,6 +199,93 @@ the run log and the error message of every contract overlapping the unread span 
 starts again from the end of the last clean capture, so it reads them again. Other chains in the
 same run still run. An empty range that cannot be confirmed is judged after the read finishes, so
 it fails the run without stopping the read early.
+
+## Retries
+
+Only `daily` retries, and it retries the whole run. A failed attempt is sorted by its error text
+(`classifyFailure` in `src/retry.ts`, checked persistent first, case-insensitive):
+
+| Category | Examples | What happens |
+| - | - | - |
+| temporary | `Finalized block unavailable`, `Chain tip unavailable`, `COUNTER_CHECK_UNREADABLE`, the re-scan's "highest head the rpc urls report ... below this run's capture end", HTTP 429 and 5xx, timeouts, `UNCORROBORATED`, HyperSync's own client errors (`http response status code 429` or `5xx`, `error sending request`, `execute http req`), `BAD_JSON` and `HS_BAD_JSON` (an answer that was not JSON), and a node that lags (`header not found`, `missing trie node`, `unknown block`, a block or transaction that `returned null`) | The run waits and starts again |
+| persistent | `COUNTER_CHECK_MISMATCH`, `COUNTER_CHECK_FAILED`, `RESCAN_UNSUPPORTED`, `DUPLICATE_KEYS`, a refused budget, an unsupported or out-of-scope chain, `SAVE_FAILED` for a permission or schema reason, HyperSync refusing the API token (`http response status code 401` or `403`) | The run stops at once |
+| unclassified | Any text neither list matches (for example an `RPC_ERROR` that names none of the lag texts above, such as `execution reverted`) | The run stops at once, so a new kind of failure is seen by a person instead of being retried |
+
+`RESCAN_FAILED`, `SAVE_FAILED`, `COVERAGE_READ_FAILED`, and the readers' `every endpoint failed` and
+`HYDRATION_FAILED`, only wrap another error, so they take the category of the text inside them. Where
+a text lists what each url answered (`https://host: <answer>`, joined with ` | `), each answer is
+sorted on its own and the worst wins, so a timeout from one url cannot hide an unknown answer from
+another; the counter check's `COUNTER_CHECK_UNREADABLE` names each unreadable day's own error the same
+way, so a refused key there is persistent. A temporary problem beside a persistent or unclassified one
+is not retried. Four texts are decided by more than their own words:
+
+- A `Finalized block unavailable` or `Chain tip unavailable` refusal is always temporary, even when
+  one of the urls named inside it answered `HTTP_401` or `HTTP_403`: the other urls may answer on
+  the next attempt. A bare 401 or 403 anywhere else is persistent.
+- The duplicate check that reports "it read no rows over days this save offered rows on" is what a
+  failed save leaves behind on an empty table. When the same attempt has a `SAVE_FAILED` on the same
+  chain, the check takes the worst category of those save failures (so a temporary save failure is
+  retried); with no `SAVE_FAILED` on its chain it stays unclassified and stops the run.
+- A contract whose range lies wholly after a failed chunk carries only `STOPPED_AT_FIRST_FAILURE`,
+  not the chunk's own error. It takes the worst category of the other reads on its chain (step
+  `read`, with a cause of their own), which include the failed chunk's, so one timed-out chunk is
+  retried rather than stopped by the contracts after it, and an unknown chunk error still stops the
+  run. It never borrows from another step; with no such read it stays unclassified.
+- An incomplete capture is classified by the cause the reader recorded. The rollback-guard note is
+  not part of that cause, so a capture that stopped for an unknown reason with a guard held reads
+  as "Cause: none recorded", which is unclassified. A capture whose status is `rollback_eligible` or
+  `unconfirmed_empty` is temporary by that status.
+
+Waits are 15 minutes, then 45 (`RUN_RETRY_WAITS_MINUTES`, so at most three attempts), and the whole
+run, waits included, must fit in 330 minutes (`RUN_DEADLINE_MINUTES`). Before waiting, the run checks
+that the wait plus the longest attempt so far still fits; if not it stops with "no time left for
+another retry". Worst case is three attempts plus 60 minutes of waits: with 35-minute attempts that
+is 165 minutes. `RUN_DEADLINE_MINUTES` above 340 is refused when the program starts (exit 2), so the
+deadline always sits inside the workflow's 350-minute job limit. The check only bounds the waits:
+the last attempt itself has no time limit, so one that runs longer than the time left is ended by
+the job's 350-minute limit, and then there is no final `PipelineRuns` row and no Slack alert for it
+(the earlier attempts are already recorded). Every attempt reads from the coverage frontier again, so
+an attempt writes only what the earlier ones did not, and every attempt uses the first attempt's start
+time, so a retry that crosses midnight UTC still re-scans and checks the same days (`runStart` in the
+pipeline options). The schema check that `daily` used to make before the loop is now made at the start
+of each attempt only, so a warehouse error there is retried like any other temporary problem.
+A duplicate check that could not run is run again by the next attempt over the same days, even when
+that attempt saves nothing on them, so a check that never ran cannot end in a clean run. An incomplete
+capture's text carries the reader's whole cause, never cut, because the retry classifies it.
+Each capture writes its Transactions coverage row before its RawLogs row, because the next attempt
+resumes from the RawLogs rows alone: a failed Transactions insert leaves the resume point in place, so
+the range is read again and gets both receipts.
+
+Every attempt writes its own `PipelineRuns` row under the same `run_id`. Its `error_message` has one
+line per problem, with the full error text and no cut:
+
+```
+ATTEMPT 2/3 step=read chain=CELO(42220) contract=0x... blocks=100..200 source=rpc:forno.celo.org category=temporary kind=failed error=<full text>
+```
+
+`step` is one of `coverage_read`, `coverage_write`, `chain_tip`, `budget`, `read`, `save`,
+`duplicate_check`, `rescan`, `counter_check`, `startup`. A coverage row that could not be inserted is
+`coverage_write` with source `bigquery`. The counter check's `source` is `oracle:<state hosts>` and
+the re-scan's is `rpc:<hosts>`. The re-scan's capture id is `<run>:rescan:<attempt>:<chain>:<from>-<to>`,
+so a second attempt does not reuse the first one's.
+
+When the run stops failing, one Slack message goes out (not one per attempt): exit code, run id,
+attempts used and waited, why it stopped, and the problems of the last attempt. Persistent and
+unclassified problems are listed first and temporary ones after them. Problems of the same category,
+step, chain, source and text collapse into one line with a count ("(12 times)"); the contract
+label at the start of the text is set aside for that comparison, so one failure repeated over many
+contracts is one line, and a line that stands for several contracts or block ranges shows a dash
+for them. Each error is cut at 600 characters, and the list ends with "... and k more" past about
+2,900 characters in all. The full text, one line per problem and never collapsed, is in
+`PipelineRuns.error_message`.
+
+Two things belong to the run and are done once, after its last attempt and before that alert, and
+not once per attempt: the freshness check (one "Data freshness alert" at most), and the reorganisation
+warning (one "Reorganisation suspected" message, with the largest count any attempt saw for each
+contract, since every attempt reads the same stored rows). The warning hears of every save as it
+returns, the re-scan's included and a capture's whose later save failed, and lists each contract on
+its own line, over as many sections of the one message as Slack's 3,000-character limit needs. A
+`runPipeline` that is not part of a retry loop does both at its own end, as before.
 
 ---
 
@@ -251,12 +339,13 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | A run exits 1 with skipped chunks | The coverage row already holds the exact ranges. `repair` is the route; `backfill --from --to` is the manual one |
 | A range looks empty and you do not believe it | `calibrate --from --to`, which repeats the identical query against every source |
 | `Finalized block unavailable for CELO` in a failed unit | No rpc url gave a usable answer to `eth_getBlockByNumber("finalized")`, so the chain was not read and nothing was written or claimed. An answer is unusable when the call fails, returns null, returns block 0 or an empty number, or is stale: more than `FINALIZED_MAX_LAG_SECONDS` behind the chain head (default 43,200, 12 hours; 43,200 blocks on Celo), because the lowest answer wins and one node stuck in the past would otherwise end every range before it starts. It is temporary: run the day again. If it repeats, check the three Celo rpc urls in `src/config.ts`; the error text names each url and what it returned or how far behind it was. `Chain tip unavailable for CELO` in the same place means the head could not be read first, so the finalized answers could not be judged |
-| `REORG SUSPECTED` in the log | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). Check the block on chain before trusting those rows' block number, hash and timestamp |
-| `RESCAN_FOUND_MISSING` in the log, and a Slack alert "Re-scan found N missing log(s)" | The previous-day re-scan found logs the first read had left out and inserted them under a capture id of the form `<run>:rescan:<chain>:<from>-<to>`. The run is not failed. Run `verify --days=...` for the day named in the alert, and look at the re-scan row in `IngestionCoverage` (`contract_address` empty, `source_kind` `rpc`), whose `error_message` gives the counts |
+| `REORG SUSPECTED` in the log, and a Slack warning "Reorganisation suspected: stored rows disagree with the chain" | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). The warning lists chain, contract and row counts and does not fail the run, and a retried run can send it again. Check the block on chain before trusting those rows' block number, hash and timestamp |
+| A Slack alert "Daily run failed" | The run stopped failing: a persistent or unclassified error, the retries used up, or no time left. Read the `category` of each line. `temporary` after the last retry means the cause was still there (check the source named on the line); `persistent` and `unclassified` need a person. The full text of every attempt is in `PipelineRuns.error_message` for the run id |
+| `RESCAN_FOUND_MISSING` in the log, and a Slack alert "Re-scan found N missing log(s)" | The previous-day re-scan found logs the first read had left out and inserted them under a capture id of the form `<run>:rescan:<attempt>:<chain>:<from>-<to>`. The run is not failed. Run `verify --days=...` for the day named in the alert, and look at the re-scan row in `IngestionCoverage` (`contract_address` empty, `source_kind` `rpc`), whose `error_message` gives the counts |
 | `COUNTER_CHECK_MISMATCH` in a failed unit, and a Slack alert "Contract counter check failed on CELO" | At the end of the run, a settled protocol day disagreed with the UBIScheme's own claimer count or claim amount. The alert has one line per day: the contract's count, the distinct and stored rows the warehouse holds, and the amount gap in raw units. `missing` days are repaired with `repair` (or `backfill` over the day's blocks), `duplicated` ones with `dedup --dry-run` then `dedup`; then run `verify --days=...` for the days named. The same days are checked again by the next run. Each compared day is stored in `OracleReconciliation` |
 | `COUNTER_CHECK_UNREADABLE` in a failed unit | The contract could not be asked, or a day could not be read: its endpoints did not agree or did not answer. The run exits 1 and nothing is known about those days. Check the state urls for the chain in `src/config.ts`, then run `verify --days=...` for the days, or let the next run check again |
 | `COUNTER_CHECK_FAILED` in a failed unit | An oracle was selected and nothing was compared (for example no frozen protocol day was left to check), or the check could not be set up; the text says which. The run exits 1 |
-| `RESCAN_FAILED` in a failed unit | The re-scan could not read, hydrate, compare or save, so the day has no second look. The first read's rows stand and the run exits 1. Fix the cause named in the error text (the Celo rpc urls in `src/config.ts` are the usual one). The day is **not re-scanned again automatically**: the next run re-scans its own yesterday only |
+| `RESCAN_FAILED` in a failed unit | The re-scan could not read, hydrate, compare or save, so the day has no second look. The first read's rows stand and the run exits 1. If it had already inserted logs before it failed (for example its Transactions save failed), the "Re-scan found N missing log(s)" alert is sent for those logs as well. Fix the cause named in the error text (the Celo rpc urls in `src/config.ts` are the usual one). The day is **not re-scanned again automatically**: the next run re-scans its own yesterday only |
 
 ---
 
@@ -266,7 +355,7 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | - | - |
 | `IngestionCoverage` | Which source read which range of which contract, what it found, what it failed on, and how far the result can be trusted. Written for every attempted range including failed ones. **This is where resume comes from** |
 | `OracleReconciliation` | What did the contract say, what does the warehouse hold, per protocol day, per run |
-| `PipelineRuns` | One row per invocation, with its exit code and its capture counts |
+| `PipelineRuns` | One row per invocation, with its exit code and its capture counts. A `daily` invocation writes one row per attempt under the same `run_id`, with one full-text line per problem in `error_message` |
 
 `IngestionCoverage` exists because an absence of rows is not an absence of events. A block range
 with no coverage row **was never scanned**, and any model that reads its emptiness as a
@@ -289,7 +378,8 @@ There is no scheduled ingestion. `.github/workflows/pipeline-daily.yml` runs onl
 dispatch, requires a target dataset and a typed confirmation, and refuses `BlockchainEvents`,
 `Staging`, `Semantic` and `Marts`. It is for sandbox runs only, but is not ready to dispatch: it
 still expects a `GCP_SA_KEY` secret, whose absence was last measured on 2026-09-28. Reconcile its
-authentication with the keyless identity design before use. Do not add a long-lived service-account
+authentication with the keyless identity design before use. The job timeout is 350 minutes, to fit
+a run with its retries (330 minutes) plus setup. Do not add a long-lived service-account
 key for convenience. Scheduling production ingestion is a separate decision that follows a
 successful production canary.
 

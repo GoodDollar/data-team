@@ -308,6 +308,37 @@ describe("C4: a verification result says what was compared, not just whether it 
     expect(report.checks[0].outcome).toBe("unreadable");
   });
 
+  it("names each unreadable day's own error in the check and in the daily run's unit", async () => {
+    const { counterCheckUnits } = await import("../../src/counter-check.js");
+    const day = 900;
+    const recorder = makeWireRecorder({
+      answers: {
+        eth_blockNumber: () => "0x" + (30_000_000).toString(16),
+        eth_call: (params: unknown[]) => {
+          const data = String((params[0] as { data: string }).data);
+          if (data.startsWith(SEL.periodStart)) return hexWord(CELO_PERIOD_START);
+          if (data.startsWith(SEL.currentDay)) return hexWord(1000);
+          return undefined; // no answer for the day getters
+        },
+      },
+    });
+    setRpcTransport(recorder.transport);
+    setBigQueryClient(warehouse({
+      periodStart: CELO_PERIOD_START,
+      dayKey: protocolDayKey,
+      rows: [{ tsSeconds: dayStart(day, CELO_PERIOD_START) + 60, amountRaw: 100n, txHash: "0xa", logIndex: 0 }],
+    }));
+
+    const report = await runVerify({ mode: "verify", chains: ["CELO"], days: [day] });
+
+    expect(report.checks[0].outcome).toBe("unreadable");
+    const dayError = report.checks[0].detail.slice(report.checks[0].detail.indexOf(`day ${day}: `));
+    expect(dayError.length, report.checks[0].detail).toBeGreaterThan(`day ${day}: `.length);
+    const [u] = counterCheckUnits(report);
+    expect(u.detail).toContain("COUNTER_CHECK_UNREADABLE");
+    expect(u.detail, "the retry classifies this text, so the day's own error has to be in it").toContain(dayError);
+  });
+
   it("stores the per-day comparison so it can be queried afterwards", async () => {
     const days = [900, 901];
     const ledger = new Map([

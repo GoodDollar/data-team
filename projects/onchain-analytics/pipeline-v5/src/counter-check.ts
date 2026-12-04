@@ -14,7 +14,7 @@
  * chains, and the mapping of a verification report onto the units and alerts of a run.
  */
 
-import { CONFIG, ORACLES, RAW_LOGS_TABLE } from "./config.js";
+import { CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE } from "./config.js";
 import type { OracleConfig } from "./config.js";
 import { dayOf } from "./oracle.js";
 import { runVerify } from "./reconcile.js";
@@ -63,6 +63,20 @@ export function chainsIngestedCleanly(summary: RunSummary, networks: NetworkConf
   });
 }
 
+/**
+ * What the check talked to, as the unit's source: `oracle:` and the hosts of the state urls the
+ * contract is read from. The same choice `consensusRead` makes (rpc.ts): the state urls, then the
+ * archive urls, then the log urls. A report that compared nothing names no chain id, so the chain
+ * the run asked about is found by its name. Null when the chain is not known.
+ */
+function oracleSourceOf(chainId: number | null, chainName?: string): string | null {
+  const network = Object.values(NETWORKS).find((n) => (chainId === null ? n.name === chainName : n.chainId === chainId));
+  if (!network) return null;
+  const r = network.readers;
+  const urls = r.stateRpcUrls.length > 0 ? r.stateRpcUrls : r.archiveRpcUrls.length > 0 ? r.archiveRpcUrls : r.rpcUrls;
+  return `oracle:${urls.map((u) => new URL(u).host).join("+")}`;
+}
+
 /** What one compared day says, in the words an alert and a unit both use. */
 const dayFacts = (d: DayVerdict): string =>
   `contract ${d.oracleCount}, warehouse ${d.distinctRows} distinct (${d.storedRows} stored), ` +
@@ -96,7 +110,9 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   if (report.outcome === "clean") return [];
 
   const chainIds = new Set(report.checks.map((c) => c.chainId));
-  const fields = { chainId: chainIds.size === 1 ? [...chainIds][0] : null };
+  const chainId = chainIds.size === 1 ? [...chainIds][0] : null;
+  const asked = report.chainsSelected.length === 1 ? report.chainsSelected[0] : undefined;
+  const fields = { chainId, step: "counter_check", source: oracleSourceOf(chainId, asked) };
   const failed = (detail: string): UnitOutcome[] => [unit("failed", RAW_LOGS_TABLE, detail, fields)];
 
   if (report.discrepantUnits > 0) {
@@ -110,8 +126,10 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   }
 
   if (report.unreadableUnits > 0) {
+    // Every check with an unreadable unit gives its reason, a check that compared some days too:
+    // its text names each unreadable day's error, which is what the retry classifies.
     const why = report.checks
-      .filter((c) => c.unreadableUnits > 0 && c.comparedUnits === 0)
+      .filter((c) => c.unreadableUnits > 0)
       .map((c) => `${c.network} ${c.contractAddress}: ${c.detail}`);
     return failed(`COUNTER_CHECK_UNREADABLE: ${report.summary}${why.length > 0 ? `; ${why.join(" | ")}` : ""}`);
   }
@@ -191,7 +209,10 @@ export async function checkCountersAfterDaily(
         `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
         `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
       log.error(detail);
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "counter_check",
+        source: `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`,
+      }));
       continue;
     }
     const days = counterCheckDays(oracle, runStartedAt, readEndSeconds);
@@ -209,7 +230,9 @@ export async function checkCountersAfterDaily(
     } catch (e: any) {
       const detail = `COUNTER_CHECK_FAILED: ${String(e?.message ?? e)}`;
       log.error(detail, { chain: network.name, days });
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId),
+      }));
       continue;
     }
 
@@ -225,7 +248,7 @@ export async function checkCountersAfterDaily(
           `COUNTER_CHECK_UNREADABLE: ${notCompared.map((d) => `day ${d}`).join(", ")} on ${network.name} not ` +
           `compared: the contract read at the pinned block had not closed ${notCompared.length === 1 ? "it" : "them"} ` +
           `(a state endpoint behind the chain). ${report.summary}`,
-          { chainId: network.chainId }));
+          { chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId) }));
       }
     }
     units.push(...owed);
