@@ -51,7 +51,7 @@ import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./c
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
-import { nowIso } from "./adapters.js";
+import { now, nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
   PipelineOpts, PipelineResult, CaptureTarget, CoverageRecord, FetchResult, NetworkConfig,
@@ -501,10 +501,14 @@ interface CaptureVerdict {
  *
  * Exported because the previous-day re-scan saves through the same writer.
  */
-export function makeChainWriter(network: NetworkConfig) {
+export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogKeys?: boolean } = {}) {
   interface Offer { captureId: string; logs: Record<string, any>[]; txs: Record<string, any>[] }
   let offers: Offer[] = [];
   let logRows = 0;
+  // The RawLogs keys the saves inserted, kept only on request: the re-scan reports per contract
+  // what it actually inserted, and a daily capture's hundreds of thousands of keys are not worth
+  // holding when nobody reads them.
+  const insertedLogKeys = new Set<string>();
   // The widest window any save of this chain actually wrote under, kept so the grades can be
   // applied afterwards over exactly the partitions the rows landed in and no more.
   let written: MergeWindow | null = null;
@@ -565,6 +569,9 @@ export function makeChainWriter(network: NetworkConfig) {
     /** The widest window any save wrote under, or null when nothing was saved. */
     writtenWindow: (): MergeWindow | null => written,
 
+    /** The RawLogs merge keys the saves inserted; empty unless `keepInsertedLogKeys` was asked for. */
+    insertedLogKeys: (): ReadonlySet<string> => insertedLogKeys,
+
     /**
      * Save everything offered: one statement set per table. Errors come out as `SAVE_FAILED`, and
      * the counts of what an earlier save of this chain already inserted stay readable, so a capture
@@ -590,7 +597,11 @@ export function makeChainWriter(network: NetworkConfig) {
             const c = countsFor(captureId);
             c.distinctOffered += keys.size;
             for (const k of keys) {
-              if (r.presentKeys.has(k)) c.skipped += 1; else c.inserted += 1;
+              if (r.presentKeys.has(k)) c.skipped += 1;
+              else {
+                c.inserted += 1;
+                if (opts.keepInsertedLogKeys) insertedLogKeys.add(k);
+              }
               if (r.reorgKeys.has(k)) c.reorgSuspects += 1;
             }
           }
@@ -1305,6 +1316,9 @@ async function recordGlobalRefusal(
  * exit mapping. They are now distinct typed outcomes and every one of them is nonzero.
  */
 export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
+  // Taken before anything is read, so a capture that runs past midnight cannot move the previous-day
+  // re-scan onto a different day.
+  const runStart = now();
   await ensureInfraTables();
   savedDays.clear();
 
@@ -1424,7 +1438,11 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
         if ("skip" in plan) {
           log.warn(`Re-scan of the previous day skipped on ${network.name}: ${plan.skip}`);
         } else {
-          for (const outcome of await rescanPreviousDay(network, targets, plan.captureEnd)) summary.add(outcome);
+          const rescan = await rescanPreviousDay(network, targets, plan.captureEnd, runStart);
+          for (const outcome of rescan.units) summary.add(outcome);
+          // Its RawLogs rows count in the run's total the way a capture unit's do (inserted plus
+          // skipped), without a unit of its own: a re-scan that ran is not a capture.
+          totalRows += rescan.rows;
         }
       }
     } finally {
