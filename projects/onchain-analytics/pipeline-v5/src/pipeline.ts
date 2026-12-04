@@ -961,7 +961,11 @@ function makeSink(p: PreparedCapture) {
       row.headAtCapture = fetch.headAtCapture;
       row.completedAt = nowIso();
       row.errorMessage = notes.join(" | ").slice(0, 4000);
-      await writeCoverage(row);
+      // Written LAST, after the Transactions row below: the next run resumes from the RawLogs rows
+      // alone (`captureChain` loads only that ledger), so this row is what moves the resume point. A
+      // Transactions row that fails to insert must leave the resume point where it was, or the range
+      // would never get its Transactions receipt. A Transactions row written before a RawLogs insert
+      // that fails is written again by the re-read, which the append-only ledger tolerates.
 
       // The transactions written by this capture get their own coverage row, because they are a
       // different grain into a different table and an empty Transactions table for a range has to
@@ -1002,6 +1006,7 @@ function makeSink(p: PreparedCapture) {
       }
       txRow.errorMessage = txNotes.join(" | ").slice(0, 4000);
       await writeCoverage(txRow);
+      await writeCoverage(row);
 
       if (status !== "complete") {
         // THE CAUSE IS IN THE TEXT. The reader's own error ("HS_TIMEOUT after 120000ms", "every

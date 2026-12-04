@@ -2086,3 +2086,22 @@ describe("11. only a range with no cause of its own borrows one", () => {
       .toEqual(["temporary", "temporary", "temporary"]);
   });
 });
+
+describe("11. the resume point moves only after both coverage receipts are written", () => {
+  it("a Transactions coverage insert that fails leaves no RawLogs receipt, so the next attempt reads the range again", async () => {
+    const real = sim.query.bind(sim);
+    sim.query = async (request: any) => {
+      if (/INSERT INTO\s+`[^`]*\.IngestionCoverage`/.test(String(request.query)) && request.params?.targetTable === TRANSACTIONS_TABLE) {
+        throw new Error("Request timeout");
+      }
+      return real(request);
+    };
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    const result = await runPipeline(RANGE);
+
+    expect(result.summary.problems.some((u) => u.step === "coverage_write")).toBe(true);
+    const rawReceipts = sim.rowsOf("IngestionCoverage").filter((r) => r.run_id === RUN_ID && r.target_table === RAW_LOGS_TABLE);
+    expect(rawReceipts, "no RawLogs receipt, so the resume point did not move past rows without a Transactions receipt").toHaveLength(0);
+  });
+});

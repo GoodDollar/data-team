@@ -252,6 +252,9 @@ of each attempt only, so a warehouse error there is retried like any other tempo
 A duplicate check that could not run is run again by the next attempt over the same days, even when
 that attempt saves nothing on them, so a check that never ran cannot end in a clean run. An incomplete
 capture's text carries the reader's whole cause, never cut, because the retry classifies it.
+Each capture writes its Transactions coverage row before its RawLogs row, because the next attempt
+resumes from the RawLogs rows alone: a failed Transactions insert leaves the resume point in place, so
+the range is read again and gets both receipts.
 
 Every attempt writes its own `PipelineRuns` row under the same `run_id`. Its `error_message` has one
 line per problem, with the full error text and no cut:

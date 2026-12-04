@@ -607,7 +607,8 @@ describe("SA-C23a: a rollback guard holds the resume frontier, it does not just 
       .filter((r) => r.contract_address === AVATAR);
 
     expect(rows.map((r) => r.status)).toEqual(["rollback_eligible", "rollback_eligible"]);
-    expect(String(rows[0].error_message)).toContain("ROLLBACK_GUARD");
+    const rawLogsRow = rows.find((r) => r.target_table === "RawLogs")!;
+    expect(String(rawLogsRow.error_message)).toContain("ROLLBACK_GUARD");
   });
 
   it("leaves a guard that holds only settled blocks alone", async () => {
