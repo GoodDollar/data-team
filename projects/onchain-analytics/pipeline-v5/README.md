@@ -212,9 +212,12 @@ Only `daily` retries, and it retries the whole run. A failed attempt is sorted b
 | unclassified | Any text neither list matches (for example an `RPC_ERROR` that names none of the lag texts above, such as `execution reverted`) | The run stops at once, so a new kind of failure is seen by a person instead of being retried |
 
 `RESCAN_FAILED`, `SAVE_FAILED`, `COVERAGE_READ_FAILED`, and the readers' `every endpoint failed` and
-`HYDRATION_FAILED`, only wrap another error, so they take the category of the text inside them (each
-url's answer, for the last two). A temporary problem beside a persistent or unclassified one is
-not retried. Four texts are decided by more than their own words:
+`HYDRATION_FAILED`, only wrap another error, so they take the category of the text inside them. Where
+a text lists what each url answered (`https://host: <answer>`, joined with ` | `), each answer is
+sorted on its own and the worst wins, so a timeout from one url cannot hide an unknown answer from
+another; the counter check's `COUNTER_CHECK_UNREADABLE` names each unreadable day's own error the same
+way, so a refused key there is persistent. A temporary problem beside a persistent or unclassified one
+is not retried. Four texts are decided by more than their own words:
 
 - A `Finalized block unavailable` or `Chain tip unavailable` refusal is always temporary, even when
   one of the urls named inside it answered `HTTP_401` or `HTTP_403`: the other urls may answer on
@@ -224,9 +227,10 @@ not retried. Four texts are decided by more than their own words:
   chain, the check takes the worst category of those save failures (so a temporary save failure is
   retried); with no `SAVE_FAILED` on its chain it stays unclassified and stops the run.
 - A contract whose range lies wholly after a failed chunk carries only `STOPPED_AT_FIRST_FAILURE`,
-  not the chunk's own error. It takes the worst category of the other problems on its chain that
-  were classified by their own text, which include the failed chunk's, so one timed-out chunk is
-  retried rather than stopped by the contracts after it. With none it stays unclassified.
+  not the chunk's own error. It takes the worst category of the other reads on its chain (step
+  `read`, with a cause of their own), which include the failed chunk's, so one timed-out chunk is
+  retried rather than stopped by the contracts after it, and an unknown chunk error still stops the
+  run. It never borrows from another step; with no such read it stays unclassified.
 - An incomplete capture is classified by the cause the reader recorded. The rollback-guard note is
   not part of that cause, so a capture that stopped for an unknown reason with a guard held reads
   as "Cause: none recorded", which is unclassified. A capture whose status is `rollback_eligible` or

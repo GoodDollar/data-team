@@ -2032,3 +2032,57 @@ describe("11. a duplicate check that could not run is run again by the next atte
     expect(result.exitCode).not.toBe(0);
   });
 });
+
+describe("11. an endpoint's own answer decides, and the worst answer wins", () => {
+  const reverted = "RPC_ERROR {\"code\":-32000,\"message\":\"execution reverted\"}";
+  it("a timeout on one url does not hide an unknown answer from another", async () => {
+    const { classifyFailure } = await retry();
+    for (const text of [
+      `chunk 1..2: every endpoint failed | https://forno.celo.org: RPC_TIMEOUT aborted | https://celo.drpc.org: ${reverted}`,
+      `chunk 1..2: HYDRATION_FAILED block 5: https://forno.celo.org: RPC_TIMEOUT aborted | https://celo.drpc.org: ${reverted}`,
+      `COUNTER_CHECK_UNREADABLE: 1/2 compared units matched; CELO ${UBI}: day 1194: https://forno.celo.org: ${reverted}`,
+    ]) expect(classifyFailure(text), text).toBe("unclassified");
+  });
+
+  it("a refused key on one url stops the run, and a counter check that names one is persistent", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("chunk 1..2: every endpoint failed | https://a.org: RPC_TIMEOUT x | https://b.org: HTTP_401 unauthorized"))
+      .toBe("persistent");
+    expect(classifyFailure(`COUNTER_CHECK_UNREADABLE: 1/2 compared units matched; CELO ${UBI}: day 1194: https://forno.celo.org: HTTP_401 unauthorized`))
+      .toBe("persistent");
+  });
+
+  it("answers that are all temporary stay temporary, and a counter check with no url answer keeps its label's category", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("chunk 1..2: every endpoint failed | https://a.org: RPC_TIMEOUT x | https://b.org:8545: HTTP_503 down"))
+      .toBe("temporary");
+    expect(classifyFailure(
+      "COUNTER_CHECK_UNREADABLE: day 1194 on CELO not compared: the contract read at the pinned block had not closed it " +
+      "(a state endpoint behind the chain). 1/2 compared units matched",
+    )).toBe("temporary");
+  });
+});
+
+describe("11. only a range with no cause of its own borrows one", () => {
+  const read = (cause: string, address = A) => unit("incomplete", RAW_LOGS_TABLE,
+    `X ${address} on CELO 1..9 is incomplete: 8 skipped chunk(s), 0 unconfirmed empty range(s), 0 rollback guard(s) ` +
+    `holding blocks at or below the start. Cause: ${cause}`,
+    { chainId: CELO_CHAIN_ID, address, step: "read" } as Partial<UnitOutcome>);
+  const STOP = "STOPPED_AT_FIRST_FAILURE: blocks 3..9 were not read (2 chunk(s)) because chunk 1..2 failed, and nothing after a failed chunk is written";
+  const checkTimeout = unit("failed", RAW_LOGS_TABLE,
+    "DUPLICATE_CHECK_FAILED: the duplicate check on RawLogs on CELO over a to b could not run: Request timeout",
+    { chainId: CELO_CHAIN_ID, step: "duplicate_check", source: "bigquery" } as Partial<UnitOutcome>);
+
+  it("the failed chunk's own unit keeps its unknown cause beside a temporary duplicate check", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([read(`chunk 1..2: attempt 1: something odd | ${STOP}`), read(STOP, B), checkTimeout]))
+      .toEqual(["unclassified", "unclassified", "temporary"]);
+  });
+
+  it("a stopped range borrows from the read that stopped it, never from another step", async () => {
+    const { classifyProblems } = await retry();
+    expect(classifyProblems([read(STOP, B), checkTimeout])).toEqual(["unclassified", "temporary"]);
+    expect(classifyProblems([read(`chunk 1..2: HS_TIMEOUT | ${STOP}`), read(STOP, B), checkTimeout]))
+      .toEqual(["temporary", "temporary", "temporary"]);
+  });
+});

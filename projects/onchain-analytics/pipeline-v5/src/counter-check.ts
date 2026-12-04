@@ -126,8 +126,10 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   }
 
   if (report.unreadableUnits > 0) {
+    // Every check with an unreadable unit gives its reason, a check that compared some days too:
+    // its text names each unreadable day's error, which is what the retry classifies.
     const why = report.checks
-      .filter((c) => c.unreadableUnits > 0 && c.comparedUnits === 0)
+      .filter((c) => c.unreadableUnits > 0)
       .map((c) => `${c.network} ${c.contractAddress}: ${c.detail}`);
     return failed(`COUNTER_CHECK_UNREADABLE: ${report.summary}${why.length > 0 ? `; ${why.join(" | ")}` : ""}`);
   }

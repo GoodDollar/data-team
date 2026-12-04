@@ -110,12 +110,39 @@ const TEMPORARY = new RegExp([
  */
 const TIP_OR_FINALIZED_REFUSAL = /^(?:[^:]*:\s*)?[^:]*?\b(?:Finalized block|Chain tip) unavailable for\b/i;
 
-/** Sort one text. A tip or finalized-block refusal first, then persistent, then temporary, otherwise unclassified. */
-export function classifyFailure(text: string): FailureCategory {
-  if (TIP_OR_FINALIZED_REFUSAL.test(text)) return "temporary";
+/**
+ * One url's answer inside a longer text: `https://host: <answer>` up to the next ` | `. The readers
+ * and the counter check join what each url said this way (`every endpoint failed | url: e | url: e`,
+ * HYDRATION_FAILED, a counter day that could not be read). The url has to open its piece (after the
+ * start, `| ` or `: `): a url quoted inside an error, as in HyperSync's "error sending request for url
+ * (https://...): connection closed", is part of that error and not an answer.
+ */
+const URL_ANSWER = /(?<=^|\| |: )https?:\/\/[^\s|()]+?: ([^|]*)/g;
+const SEVERITY: Record<FailureCategory, number> = { temporary: 0, unclassified: 1, persistent: 2 };
+const worse = (a: FailureCategory | null, b: FailureCategory): FailureCategory =>
+  a === null || SEVERITY[b] > SEVERITY[a] ? b : a;
+
+/** One text against the two lists: persistent first, then temporary, otherwise unclassified. */
+function byPatterns(text: string): FailureCategory {
   if (PERSISTENT.test(text)) return "persistent";
   if (TEMPORARY.test(text)) return "temporary";
   return "unclassified";
+}
+
+/**
+ * Sort one text. A tip or finalized-block refusal is temporary. A text that carries url answers is
+ * the worst of those answers, each sorted on its own, so a timeout from one url cannot hide an unknown
+ * answer from another; the words around the answers count too unless no pattern matches them (they
+ * are then only the wrapper). Any other text is sorted by the lists.
+ */
+export function classifyFailure(text: string): FailureCategory {
+  if (TIP_OR_FINALIZED_REFUSAL.test(text)) return "temporary";
+  const answers = [...text.matchAll(URL_ANSWER)].map((m) => m[1]);
+  if (answers.length === 0) return byPatterns(text);
+  const around = byPatterns(text.replace(URL_ANSWER, " "));
+  let worst: FailureCategory | null = around === "unclassified" ? null : around;
+  for (const a of answers) worst = worse(worst, byPatterns(a));
+  return worst ?? "unclassified";
 }
 
 /**
@@ -137,7 +164,17 @@ const EMPTY_CHECK = /DUPLICATE_CHECK_FAILED[\s\S]*it read no rows over days this
  * whose range lies wholly after that chunk carries this line and not the chunk's own error.
  */
 const STOPPED_READ = "STOPPED_AT_FIRST_FAILURE";
-const SEVERITY: Record<FailureCategory, number> = { temporary: 0, unclassified: 1, persistent: 2 };
+
+/**
+ * True when a read's recorded cause is nothing but the stop line: the contract's range lay wholly
+ * after the failed chunk, so the chunk's own error is not in its text. A unit that also names another
+ * cause (the failed chunk's own contract) is classified by its text like any other.
+ */
+function onlyStopped(u: UnitOutcome): boolean {
+  const at = u.detail.indexOf("Cause: ");
+  const cause = at < 0 ? u.detail : u.detail.slice(at + "Cause: ".length);
+  return cause.includes(STOPPED_READ) && cause.split(" | ").every((s) => s.trim().startsWith(STOPPED_READ));
+}
 
 /**
  * Sort every problem of one attempt. Each is classified by its own text, with two exceptions that
@@ -146,19 +183,19 @@ const SEVERITY: Record<FailureCategory, number> = { temporary: 0, unclassified: 
  *   - the duplicate check that read no rows takes the worst category of that chain's SAVE_FAILED
  *     problems, because a temporary save outage on an empty table makes the check read nothing and a
  *     retry fixes both;
- *   - a read left unread after a failed chunk takes the worst category of that chain's problems that
- *     were classified by their own text, which include the failed chunk's (its contract's text carries
- *     the chunk's error), so one timed-out chunk is retried and not stopped by the contracts after it.
+ *   - a read whose only cause is the stop line takes the worst category of that chain's other reads
+ *     (step `read`, with a cause of their own), which include the failed chunk's, unclassified
+ *     included. So one timed-out chunk is retried and not stopped by the contracts after it, and an
+ *     unknown chunk error still stops the run. It never borrows from another step.
  *
  * With nothing to borrow on its chain, each stays unclassified.
  */
 export function classifyProblems(problems: UnitOutcome[]): FailureCategory[] {
   const own = problems.map((p) => classifyUnit(p));
-  const worstOn = (chainId: number, from: (q: UnitOutcome, j: number) => boolean): FailureCategory | null => {
+  const worstOn = (chainId: number, from: (q: UnitOutcome) => boolean): FailureCategory | null => {
     let worst: FailureCategory | null = null;
     problems.forEach((q, j) => {
-      if (q.chainId !== chainId || !from(q, j)) return;
-      if (worst === null || SEVERITY[own[j]] > SEVERITY[worst]) worst = own[j];
+      if (q.chainId === chainId && from(q)) worst = worse(worst, own[j]);
     });
     return worst;
   };
@@ -167,8 +204,8 @@ export function classifyProblems(problems: UnitOutcome[]): FailureCategory[] {
     if (EMPTY_CHECK.test(p.detail)) {
       return worstOn(p.chainId, (q) => q.detail.includes("SAVE_FAILED")) ?? own[i];
     }
-    if (p.detail.includes(STOPPED_READ)) {
-      return worstOn(p.chainId, (q, j) => own[j] !== "unclassified") ?? own[i];
+    if (onlyStopped(p)) {
+      return worstOn(p.chainId, (q) => q.step === "read" && !onlyStopped(q)) ?? own[i];
     }
     return own[i];
   });
