@@ -34,7 +34,7 @@ import { join } from "path";
 import { randomUUID } from "crypto";
 import {
   CONFIG, fullTableName, stagingTableId, stagingTableName, MERGE_KEYS, ALL_HISTORY_VIEWS,
-  RAW_LOGS_TABLE,
+  RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
 } from "./config.js";
 import { log } from "./log.js";
 import { windowPredicate, windowForSpan, partitionsSpanned } from "./window.js";
@@ -262,6 +262,26 @@ export async function storedLogKeys(
     { chainId, from: fromBlock, to: toBlock }
   );
   return new Set(rows.map((r: any) => `${String(r.tx_hash)}|${String(r.log_index)}`));
+}
+
+/**
+ * The transaction hashes `Transactions` holds for one chain over a block range, read inside a
+ * literal window. The re-scan's second half of "what is stored": a log whose RawLogs row was saved
+ * while its transaction's save failed (RawLogs saves first) counts as missing until both are stored.
+ */
+export async function storedTxHashes(
+  chainId: number,
+  fromBlock: number,
+  toBlock: number,
+  window: MergeWindow
+): Promise<Set<string>> {
+  const rows = await bqQuery(
+    `SELECT tx_hash FROM ${fullTableName(TRANSACTIONS_TABLE)} T
+     WHERE ${windowPredicate("T", window)} AND T.chain_id = @chainId
+       AND T.block_number BETWEEN @from AND @to`,
+    { chainId, from: fromBlock, to: toBlock }
+  );
+  return new Set(rows.map((r: any) => String(r.tx_hash)));
 }
 
 /**

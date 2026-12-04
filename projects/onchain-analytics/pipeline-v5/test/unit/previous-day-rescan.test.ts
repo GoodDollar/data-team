@@ -119,6 +119,8 @@ interface Scenario {
   failing?: string[];
   /** One url that lags: it reports this head, has no block above it and no finalized block. */
   staleUrl?: { url: string; head: number };
+  /** Every url lags: each reports this head and has no block above it (the finalized tag still answers). */
+  rpcHead?: number;
 }
 
 /** The fake chain over the wire, plus the primary reader and the tip. Returns what each saw. */
@@ -138,18 +140,19 @@ function arrange(s: Scenario = {}) {
   };
 
   const stale = (url: string): boolean => s.staleUrl !== undefined && url === s.staleUrl.url;
+  const headOf = (url: string): number => (stale(url) ? s.staleUrl!.head : s.rpcHead ?? tip);
 
   const recorder = makeWireRecorder({
     answers: {
       eth_blockNumber: (_params: unknown[], url: string) => {
         guard("eth_blockNumber");
-        return hex(stale(url) ? s.staleUrl!.head : tip);
+        return hex(headOf(url));
       },
       eth_getBlockByNumber: (params: unknown[], url: string) => {
         guard("eth_getBlockByNumber");
         if (params[0] === "finalized") return stale(url) ? null : { number: hex(tip - 100), hash: hash32("finalized") };
         const n = Number(params[0]);
-        if (stale(url) && n > s.staleUrl!.head) return null;
+        if (n > headOf(url)) return null;
         return { number: hex(n), hash: hash32(`b${n}`), timestamp: hex(tsOf(n)) };
       },
       eth_getLogs: (params: unknown[]) => {
@@ -281,7 +284,7 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(Number(cov.to_block)).toBe(DAY_LAST);
     expect(cov.error_message).toBe(
       `RESCAN of ${DAY} blocks ${FIRST}..${DAY_LAST}: rpc returned 2 log(s), 1 already stored, ` +
-      `1 missing, 1 inserted, 0 stored log(s) no url returned`);
+      `1 missing, 1 inserted, 1 transaction(s) inserted, 0 stored log(s) no url returned`);
 
     const [txCov] = rescanCoverage(TRANSACTIONS_TABLE);
     expect(rescanCoverage(TRANSACTIONS_TABLE), "and one for Transactions").toHaveLength(1);
@@ -376,6 +379,36 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(rescanCoverage(RAW_LOGS_TABLE)[0].status).toBe("complete");
     expect(warnings.mock.calls.map((c) => String(c[0])).join(" | "), "the lagging url is named")
       .toContain(`${new URL(CELO_URLS[0]).host} reports head ${staleHead}`);
+  });
+
+  it("4d. every url's head below this run's capture end fails the re-scan, never shortens it", async () => {
+    const rpcHead = FIRST + 40_000;
+    const { recorder } = arrange({ rpcHead });
+
+    const result = await runPipeline(DAILY);
+
+    const failed = result.summary.units.filter((u) => u.kind === "failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].detail).toContain(`RESCAN_FAILED: ${DAY}`);
+    expect(failed[0].detail).toContain(`the highest head the rpc urls report, ${rpcHead}, is below`);
+    expect(captureExitCodeFor(result.summary)).toBe(1);
+    expect(recorder.of("eth_getLogs"), "nothing read over a range the urls cannot serve").toHaveLength(0);
+  });
+
+  it("4e. the day is the one before the run started, even when the capture crosses midnight", async () => {
+    // The run starts at 23:59 on 2026-06-10; the clock passes midnight while the capture reads. The
+    // re-scan must look at 2026-06-09, the day before the run started.
+    let clock = new Date("2026-06-10T23:59:00Z");
+    setClock({ now: () => clock });
+    const { recorder } = arrange({
+      primaryResult: () => { clock = new Date("2026-06-11T00:01:00Z"); return {}; },
+    });
+
+    await runPipeline(DAILY);
+
+    const calls = getLogsCalls(recorder);
+    expect(Math.min(...calls.map((c) => c.from)), "starts at 2026-06-09T00:00Z").toBe(FIRST);
+    expect(Math.max(...calls.map((c) => c.to)), "ends at the day's last block").toBe(DAY_LAST);
   });
 
   it("5. a re-scan that cannot read fails the run and keeps the primary save", async () => {
@@ -509,7 +542,7 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(Number(cov.rows_inserted)).toBe(0);
     expect(cov.error_message).toBe(
       `RESCAN of ${DAY} blocks ${FIRST}..${DAY_LAST}: rpc returned 1 log(s), 1 already stored, ` +
-      `0 missing, 0 inserted, 0 stored log(s) no url returned`);
+      `0 missing, 0 inserted, 0 transaction(s) inserted, 0 stored log(s) no url returned`);
     expect(rescanCoverage(TRANSACTIONS_TABLE)).toHaveLength(1);
   });
 
@@ -579,6 +612,53 @@ describe("CONTROLS: when the re-scan must not run", () => {
     const [cov] = rescanCoverage(RAW_LOGS_TABLE);
     expect(Number(cov.rows_inserted)).toBe(0);
     expect(cov.error_message).toContain("1 missing, 0 inserted");
+  });
+
+  it("10c. a stored log whose transaction is not stored gets its transaction, and no log alert", async () => {
+    // An earlier save committed L2's log and failed before its transaction (RawLogs saves first). The
+    // re-scan must see the transaction as missing, or the gap is never filled.
+    sim.rowsOf(RAW_LOGS_TABLE).push(rawLogRow({
+      chainId: CELO_CHAIN_ID, blockNumber: L2.block, blockTimestamp: new Date(tsOf(L2.block) * 1000).toISOString(),
+      txHash: hash32(L2.tx), logIndex: L2.logIndex, contractAddress: B,
+    }));
+    arrange();
+
+    const result = await runPipeline(DAILY);
+
+    expect(result.failed).toBe(0);
+    expect(sim.rowsOf(TRANSACTIONS_TABLE).map((r) => r.tx_hash), "the transaction is now stored").toContain(hash32(L2.tx));
+    expect(sim.rowsOf(RAW_LOGS_TABLE).filter((r) => r.tx_hash === hash32(L2.tx)), "the log is not stored twice").toHaveLength(1);
+    expect(rescanAlerts(), "no log was missing").toHaveLength(0);
+    const [txCov] = rescanCoverage(TRANSACTIONS_TABLE);
+    expect(Number(txCov.rows_inserted)).toBe(1);
+    expect(rescanCoverage(RAW_LOGS_TABLE)[0].error_message).toContain("0 inserted, 1 transaction(s) inserted");
+  });
+
+  it("10d. the alert counts per contract only the logs the save inserted", async () => {
+    // L3 on A is stored under another block, so the save skips it; L2 on B is new.
+    const L3: FakeLog = { address: A, block: FIRST + 300, tx: "tx-3", logIndex: 0 };
+    const elsewhere = FIRST - 5_000;
+    sim.rowsOf(RAW_LOGS_TABLE).push(rawLogRow({
+      chainId: CELO_CHAIN_ID, blockNumber: elsewhere, blockTimestamp: new Date(tsOf(elsewhere) * 1000).toISOString(),
+      txHash: hash32(L3.tx), logIndex: L3.logIndex, contractAddress: A,
+    }));
+    arrange({ rpcLogs: [L1, L2, L3] });
+
+    await runPipeline(DAILY);
+
+    expect(rescanAlerts()).toHaveLength(1);
+    const alert = rescanAlerts()[0];
+    expect(alert).toContain("Re-scan found 1 missing log(s)");
+    expect(alert).toContain(`${B}: 1`);
+    expect(alert, "A's log was not inserted").not.toContain(`${A}:`);
+  });
+
+  it("10e. the re-scan's inserted logs count in the run's row total", async () => {
+    arrange({ primaryLogs: [], rpcLogs: [L2] });
+
+    const result = await runPipeline(DAILY);
+
+    expect(result.totalRows, "the one log the re-scan saved").toBe(1);
   });
 });
 
