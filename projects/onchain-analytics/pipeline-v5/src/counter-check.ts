@@ -207,7 +207,10 @@ export async function checkCountersAfterDaily(
         `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
         `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
       log.error(detail);
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "counter_check",
+        source: `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`,
+      }));
       continue;
     }
     const days = counterCheckDays(oracle, runStartedAt, readEndSeconds);
@@ -243,7 +246,7 @@ export async function checkCountersAfterDaily(
           `COUNTER_CHECK_UNREADABLE: ${notCompared.map((d) => `day ${d}`).join(", ")} on ${network.name} not ` +
           `compared: the contract read at the pinned block had not closed ${notCompared.length === 1 ? "it" : "them"} ` +
           `(a state endpoint behind the chain). ${report.summary}`,
-          { chainId: network.chainId }));
+          { chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId) }));
       }
     }
     units.push(...owed);

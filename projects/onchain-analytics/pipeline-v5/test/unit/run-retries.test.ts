@@ -873,7 +873,7 @@ describe("every attempt gets the first attempt's start", () => {
       headAtCapture: to + 100, rollbackGuards: [],
     } as FetchResult));
     const counterStarts: string[] = [];
-    hooks.counter = async (_chains: unknown, runStart: Date) => { counterStarts.push(runStart.toISOString()); return []; };
+    hooks.counter = async (_chains: unknown, _summary: unknown, runStart: Date) => { counterStarts.push(runStart.toISOString()); return []; };
 
     const result = await runDailyWithRetries({ ...DAILY_OPTS, addresses: [A] }, runPipeline, async () => {});
 
@@ -894,7 +894,7 @@ describe("every attempt gets the first attempt's start", () => {
 
   it("runPipeline uses the start it is given, and takes its own when it is given none", async () => {
     let seen: Date | null = null;
-    hooks.counter = async (_chains: unknown, runStart: Date) => { seen = runStart; return []; };
+    hooks.counter = async (_chains: unknown, _summary: unknown, runStart: Date) => { seen = runStart; return []; };
     const given = new Date("2026-01-02T03:04:05Z");
     setClock({ now: () => new Date("2026-06-10T01:00:00Z") });
     setReaderOverride(async (_n, _a, from, to) => ({
@@ -1354,14 +1354,25 @@ describe("the units each part of a run makes carry a step and a source", () => {
     }
   });
 
+  /** A run that read the Celo UBIScheme to a block, and a chain whose rpc nodes answer that block's timestamp. */
+  const readUbi = (): RunSummary => {
+    const s = new RunSummary();
+    s.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: UBI, fromBlock: 40_000_000, toBlock: 40_100_000,
+    }));
+    return s;
+  };
+  const blockTimestampAnswer = { eth_getBlockByNumber: () => ({ number: "0x2625a00", timestamp: "0x" + (Date.parse("2026-06-09T23:00:00Z") / 1000).toString(16) }) };
+
   it("the counter check that could not start: step counter_check, COUNTER_CHECK_FAILED, persistent", async () => {
     const { classifyUnit } = await retry();
     const { checkCountersAfterDaily } = await vi.importActual<typeof import("../../src/counter-check.js")>("../../src/counter-check.js");
     const oracle = oraclesBefore.find((o) => o.address.toLowerCase() === UBI)!;
     ORACLES.push(oracle);
     hooks.verify = async () => { throw new Error("setup went wrong"); };
+    setRpcTransport(makeWireRecorder({ answers: blockTimestampAnswer }).transport);
 
-    const units = await checkCountersAfterDaily([NETWORKS.CELO], new Date("2026-06-10T01:00:00Z"));
+    const units = await checkCountersAfterDaily([NETWORKS.CELO], readUbi(), new Date("2026-06-10T01:00:00Z"));
 
     expect(units).toHaveLength(1);
     expect(units[0].detail).toBe("COUNTER_CHECK_FAILED: setup went wrong");
@@ -1374,9 +1385,9 @@ describe("the units each part of a run makes carry a step and a source", () => {
     const { classifyUnit } = await retry();
     const { checkCountersAfterDaily } = await vi.importActual<typeof import("../../src/counter-check.js")>("../../src/counter-check.js");
     ORACLES.push(oraclesBefore.find((o) => o.address.toLowerCase() === UBI)!);
-    setRpcTransport(makeWireRecorder({ answers: {}, failWith: Object.fromEntries(NETWORKS.CELO.readers.stateRpcUrls.map((u) => [u, 503])) }).transport);
+    setRpcTransport(makeWireRecorder({ answers: blockTimestampAnswer, failWith: Object.fromEntries(NETWORKS.CELO.readers.stateRpcUrls.map((u) => [u, 503])) }).transport);
 
-    const units = await checkCountersAfterDaily([NETWORKS.CELO], new Date("2026-06-10T01:00:00Z"));
+    const units = await checkCountersAfterDaily([NETWORKS.CELO], readUbi(), new Date("2026-06-10T01:00:00Z"));
 
     expect(units).toHaveLength(1);
     expect(units[0].detail).toContain("COUNTER_CHECK_UNREADABLE");
