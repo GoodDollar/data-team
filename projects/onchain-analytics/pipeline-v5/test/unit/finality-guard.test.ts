@@ -18,7 +18,7 @@ import { ensureInfraTables } from "../../src/bq.js";
 import { RUN_ID, log } from "../../src/log.js";
 import { captureExitCodeFor } from "../../src/outcome.js";
 import {
-  CONFIG, NETWORKS, RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
+  CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
 } from "../../src/config.js";
 import {
   setBigQueryClient, setReaderOverride, setRpcTransport, setWorkerRunner, resetAdapters,
@@ -46,6 +46,7 @@ const BACKFILL = { mode: "backfill" as const, chains: ["CELO"], addresses: [A, B
 let sim: BigQuerySimulator;
 let confirmBefore: boolean;
 let rescanBefore: typeof NETWORKS.CELO.readers.rescanSource;
+let oraclesBefore: typeof ORACLES;
 
 beforeEach(async () => {
   // These tests are about where the capture's read stops. A daily run now also re-reads the
@@ -53,6 +54,9 @@ beforeEach(async () => {
   // recorder does not answer, so the re-scan is switched off here.
   rescanBefore = NETWORKS.CELO.readers.rescanSource;
   NETWORKS.CELO.readers.rescanSource = null;
+  // Likewise the end-of-run check against the contract's own counters (daily-counter-check.test.ts),
+  // which asks the contract through a transport this file does not script.
+  oraclesBefore = ORACLES.splice(0);
   sim = new BigQuerySimulator();
   sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, []);
   sim.defineTable(TRANSACTIONS_TABLE, TRANSACTIONS_COLUMNS, []);
@@ -76,6 +80,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   NETWORKS.CELO.readers.rescanSource = rescanBefore;
+  ORACLES.push(...oraclesBefore);
   CONFIG.CONFIRM_EMPTY_CHUNKS = confirmBefore;
   vi.restoreAllMocks();
   resetAdapters();

@@ -51,7 +51,8 @@ import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./c
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
-import { nowIso } from "./adapters.js";
+import { chainsIngestedCleanly, checkCountersAfterDaily } from "./counter-check.js";
+import { now, nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
   PipelineOpts, PipelineResult, CaptureTarget, CoverageRecord, FetchResult, NetworkConfig,
@@ -1305,6 +1306,7 @@ async function recordGlobalRefusal(
  * exit mapping. They are now distinct typed outcomes and every one of them is nonzero.
  */
 export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
+  const startedAt = now();
   await ensureInfraTables();
   savedDays.clear();
 
@@ -1435,6 +1437,16 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   }
 
   if (opts.mode === "daily") await checkFreshness(networks);
+
+  // THE CONTRACT'S OWN COUNTERS, last, so it sees every chain's capture, re-scan and duplicate check.
+  // Only a daily run with no explicit range, and only the chains this run ingested cleanly: a
+  // chain that failed or read nothing would report a mismatch that is expected noise. A mismatch
+  // or an unreadable contract is a failed unit, so the run exits nonzero (counter-check.ts).
+  if (opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined) {
+    for (const outcome of await checkCountersAfterDaily(chainsIngestedCleanly(summary, inScope), startedAt)) {
+      summary.add(outcome);
+    }
+  }
 
   return resultOf(summary, totalRows);
 }
