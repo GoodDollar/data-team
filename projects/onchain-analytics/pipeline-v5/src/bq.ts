@@ -238,6 +238,33 @@ export async function countRowsInRange(
 }
 
 /**
+ * The keys of every RawLogs row stored for a chain over a block range, as `tx_hash|log_index`.
+ *
+ * What the previous-day re-scan compares the second source's logs against: a log whose key is not
+ * here is missing. TAKES A WINDOW for the reason `countRowsInRange` does, and reads the key columns
+ * only, so it bills like the other windowed reads: one monthly partition for a day. The window is
+ * the day plus a day either side, so a log stored under a timestamp that moved by a few seconds is
+ * still found. One statement per re-scan.
+ *
+ * Both sides build the key with `String()`, so an INT64 BigQuery hands back as a string matches the
+ * number the second source reports.
+ */
+export async function storedLogKeys(
+  chainId: number,
+  fromBlock: number,
+  toBlock: number,
+  window: MergeWindow
+): Promise<Set<string>> {
+  const rows = await bqQuery(
+    `SELECT tx_hash, log_index FROM ${fullTableName(RAW_LOGS_TABLE)} T
+     WHERE ${windowPredicate("T", window)} AND T.chain_id = @chainId
+       AND T.block_number BETWEEN @from AND @to`,
+    { chainId, from: fromBlock, to: toBlock }
+  );
+  return new Set(rows.map((r: any) => `${String(r.tx_hash)}|${String(r.log_index)}`));
+}
+
+/**
  * Every column the live table actually has. The pipeline writes a subset: the L0 contract added
  * columns for events this pipeline does not yet ingest, and MERGE ... INSERT ROW requires the
  * source and target column lists to match exactly. Naming columns explicitly makes the write

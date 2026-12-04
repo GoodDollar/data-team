@@ -1,0 +1,361 @@
+/**
+ * rescan.ts -- read the previous UTC day again from the chain's second source, and insert what the
+ * first read left out.
+ *
+ * WHY THIS EXISTS. Any single source can return fewer events than exist, with no error. HyperSync is
+ * Celo's reader in a daily run: an empty answer is double-checked (`confirmEmptyRange`), but a log
+ * it leaves out of a NON-empty answer is never looked for again, because nothing else reads that
+ * block range. So after a chain's capture, a daily run asks the chain's public RPC nodes for every
+ * log of yesterday, compares their keys with what RawLogs holds, and inserts only the ones that are
+ * missing. The save is insert-only, so anything already stored is skipped and a second look can
+ * never overwrite a first one.
+ *
+ * WHAT IT IS NOT. It is a second look, not proof. forno, one of the three nodes, has been measured
+ * returning false zeros on 20 to 90 percent of `eth_getLogs` calls with no error, so a day every url
+ * answers short passes as "nothing missing". What it can do is find a log, and a find is sound.
+ *
+ * WHICH DAY, AND WHICH BLOCKS. The UTC calendar day before the run starts, the unit the save window
+ * and the duplicate check already work in. The first and last block of that day are found by binary
+ * search on block timestamps, never by arithmetic on a block rate (one chain here changed its block
+ * time mid-life). The range is capped at the lowest block this run's own capture reached, so a
+ * re-scan never writes above what the capture read, and the capture already stopped at a final
+ * block.
+ *
+ * A FOUND LOG IS NOT A FAILURE and a re-scan that cannot run IS. Finding missing logs means the job
+ * the run exists for, a complete day, is now done, and failing it would only send the retry path
+ * into a run that had already fixed itself. So it inserts, alerts, and leaves the exit code alone.
+ * A re-scan that could not read, hydrate, compare or save leaves the day without its second look
+ * and says so with a failed unit, because a check that silently did not run reads exactly like a
+ * clean one.
+ *
+ * ONE WRITER. The insert goes through the chain's writer (`makeChainWriter`), the same one the
+ * capture uses, so the saved days are recorded for the chain's duplicate check, which runs after
+ * this and therefore covers the rows written here.
+ */
+
+import { CONFIG, RAW_LOGS_TABLE, TRANSACTIONS_TABLE } from "./config.js";
+import { log, RUN_ID } from "./log.js";
+import { now, nowIso } from "./adapters.js";
+import { rpcCall } from "./rpc.js";
+import { callRotating, getLogsFrom, hydrateLogs, readerFor, type EndpointAnswer } from "./reader.js";
+import { normaliseChunk } from "./normalise.js";
+import { projectChunk } from "./batch.js";
+import { rawLogRows, transactionRows } from "./rawrow.js";
+import { eraIndexFor } from "./registry.js";
+import { recordCoverage, storedLogKeys } from "./bq.js";
+import { windowsForDays } from "./window.js";
+import { makeChainWriter, type SaveCounts } from "./pipeline.js";
+import { alertRescanFoundMissing } from "./slack.js";
+import { unit, type UnitOutcome } from "./outcome.js";
+import type { CaptureTarget, ChunkResult, CoverageRecord, NetworkConfig } from "./types.js";
+
+const DAY_SECONDS = 86_400;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+const hexBlock = (n: number): string => "0x" + n.toString(16);
+
+/** The identity of a log: transaction hash and log index, as the stored key is built. */
+const keyOfRpcLog = (l: any): string => `${String(l.transactionHash).toLowerCase()}|${Number(l.logIndex)}`;
+
+/** The hosts of a url list, for a source id. */
+const hostsOf = (urls: string[]): string => urls.map((u) => new URL(u).host).join("+");
+
+/**
+ * Whether a re-scan may run after a chain's capture, and how far it may read.
+ *
+ * It does not run when the capture left any failed, incomplete or refused unit (the run is already
+ * failing, and the range this run reached is not what its units say), or when no RawLogs unit
+ * completed (nothing was read to compare against). Otherwise its range ends at the lowest `toBlock`
+ * among the completed RawLogs units, never above what this run's own capture reached.
+ */
+export function rescanPlanFor(outcomes: UnitOutcome[]): { captureEnd: number } | { skip: string } {
+  const bad = outcomes.filter((o) => o.kind === "failed" || o.kind === "incomplete" || o.kind === "refused_budget");
+  if (bad.length > 0) {
+    return {
+      skip: `the chain's capture left ${bad.length} failed, incomplete or refused unit(s) ` +
+        `(first: ${bad[0].detail.slice(0, 200)}), so the run is already failing and its range is not settled`,
+    };
+  }
+  const ends = outcomes
+    .filter((o) => o.kind === "completed" && o.grain === RAW_LOGS_TABLE && o.toBlock !== null)
+    .map((o) => o.toBlock as number);
+  if (ends.length === 0) return { skip: "no RawLogs unit completed in this run, so nothing was read to re-scan against" };
+  return { captureEnd: Math.min(...ends) };
+}
+
+/**
+ * The chain head as the RPC urls report it: the LOWEST answer, because the head every url can
+ * already serve is the only one all of them can answer about. A url that fails or answers something
+ * that is not a block number is no answer. Throws when no url answers.
+ */
+async function rpcHead(network: NetworkConfig): Promise<number> {
+  const heads: number[] = [];
+  const errors: string[] = [];
+  for (const url of network.readers.rpcUrls) {
+    const r = await rpcCall(url, "eth_blockNumber", []);
+    if (r.ok) {
+      let n = Number.NaN;
+      try { n = Number(BigInt(String(r.result))); } catch { /* counted as unusable below */ }
+      if (Number.isFinite(n)) heads.push(n);
+      else errors.push(`${new URL(url).host}: unusable head ${JSON.stringify(r.result).slice(0, 100)}`);
+    } else {
+      errors.push(`${new URL(url).host}: ${r.error}`);
+    }
+    await sleep(CONFIG.RPC_PAUSE_MS);
+  }
+  if (heads.length === 0) throw new Error(`RPC head unavailable: ${errors.join(" | ")}`);
+  return Math.min(...heads);
+}
+
+/**
+ * The first block whose timestamp is at or after `unixSeconds`, found by binary search on
+ * `eth_getBlockByNumber` between block 1 and `head`, rotating over the chain's rpc urls with
+ * `callRotating` (one url, celo.drpc.org, rejects the method and the rotation moves past it).
+ * Returns `head + 1` when every block up to the head is earlier than that time.
+ *
+ * No block-to-time arithmetic: a block's own timestamp is the only thing believed. About 26 calls
+ * for a chain of 50 million blocks.
+ */
+export async function blockAtOrAfter(network: NetworkConfig, unixSeconds: number, head: number): Promise<number> {
+  const urls = network.readers.rpcUrls;
+  let lo = 1;
+  let hi = head + 1;
+  let call = 0;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const r = await callRotating(urls, call++, "eth_getBlockByNumber", [hexBlock(mid), false]);
+    if (!r.ok) throw new Error(`block search: block ${mid}: ${r.errors.join(" | ")}`);
+    const ts = Number(r.result.timestamp);
+    if (!Number.isFinite(ts)) throw new Error(`block search: block ${mid} returned no usable timestamp ${JSON.stringify(r.result.timestamp)}`);
+    if (ts >= unixSeconds) hi = mid; else lo = mid + 1;
+  }
+  return lo;
+}
+
+/**
+ * Re-read the previous UTC day from the chain's second source and insert the logs that are missing.
+ * Returns the units the re-scan owes the run: none when it ran (clean, or found and inserted), none
+ * when its range was empty, and one failed unit when it could not run.
+ *
+ * `captureEnd` is the highest block this run's own capture reached on every contract (see
+ * `rescanPlanFor`). `targets` are every target of the chain in this run, one address list.
+ */
+export async function rescanPreviousDay(
+  network: NetworkConfig,
+  targets: CaptureTarget[],
+  captureEnd: number
+): Promise<UnitOutcome[]> {
+  const startedAt = nowIso();
+  const run = now();
+  const dayStartMs = Date.UTC(run.getUTCFullYear(), run.getUTCMonth(), run.getUTCDate() - 1);
+  const day = new Date(dayStartMs).toISOString().slice(0, 10);
+  const dayStart = dayStartMs / 1000;
+
+  if (network.readers.rescanSource !== "rpc") {
+    // Only the rpc source is built. A chain configured for another one must say so, not skip.
+    const detail =
+      `RESCAN_UNSUPPORTED: ${network.name} names the re-scan source ${JSON.stringify(network.readers.rescanSource)}, ` +
+      `and only "rpc" is built`;
+    log.error(detail);
+    return [unit("unsupported", RAW_LOGS_TABLE, detail, { chainId: network.chainId })];
+  }
+
+  const urls = network.readers.rpcUrls;
+  let range: { from: number; to: number } | null = null;
+  let captureId = "";
+  let head: number | null = null;
+  let sourceId = `rpc:${hostsOf(urls)}`;
+  let logsSeen = 0;
+  let chunksPlanned = 0;
+  let chunksOk = 0;
+  let skipped: [number, number][] = [];
+  let writer: ReturnType<typeof makeChainWriter> | null = null;
+  let recorded = false;
+  const countsNow = (): SaveCounts | null => (writer && captureId ? writer.countsFor(captureId) : null);
+
+  /** The two coverage rows, with this re-scan's own capture ids and no contract address. */
+  const coverageRows = (status: string, message: string): CoverageRecord[] => {
+    const c = countsNow();
+    return ([[RAW_LOGS_TABLE, captureId], [TRANSACTIONS_TABLE, `${captureId}:tx`]] as const).map(([grain, id]) => ({
+      captureId: id, runId: RUN_ID,
+      chainId: network.chainId, network: network.name,
+      contractAddress: null,
+      targetTable: grain, tableId: grain,
+      fromBlock: range!.from, toBlock: range!.to,
+      status,
+      chunksPlanned, chunksOk, skippedRanges: JSON.stringify(skipped),
+      rowsMerged: c === null ? 0 : grain === RAW_LOGS_TABLE ? c.distinctOffered : c.txInserted + c.txSkipped,
+      rowsInserted: c === null ? 0 : grain === RAW_LOGS_TABLE ? c.inserted : c.txInserted,
+      rowsUpdated: 0, logsSeen,
+      sourceKind: "rpc" as const, sourceId,
+      confirmingSourceKind: null, confirmingSourceId: null,
+      confirmationResult: "unavailable",
+      assurance: "C" as const,
+      headAtCapture: head, missRateCalibrated: null, passesRun: null, gainSeries: null,
+      startedAt, completedAt: nowIso(),
+      errorMessage: message.slice(0, 4000),
+    }));
+  };
+
+  try {
+    head = await rpcHead(network);
+    const from = await blockAtOrAfter(network, dayStart, head);
+    const nextDayFrom = await blockAtOrAfter(network, dayStart + DAY_SECONDS, head);
+    const to = Math.min(nextDayFrom - 1, captureEnd);
+    if (to < from) {
+      log.warn(
+        `Re-scan of ${day} skipped on ${network.name}: its range ${from}..${to} is empty ` +
+        `(this run's capture reached block ${captureEnd}, the day starts at block ${from})`
+      );
+      return [];
+    }
+    range = { from, to };
+    captureId = `${RUN_ID}:rescan:${network.chainId}:${from}-${to}`;
+    log.info(`Re-scan of ${day} on ${network.name}: blocks ${from}..${to} from ${hostsOf(urls)}`, {
+      captureId, captureEnd, head,
+    });
+
+    // ------------------------------------------------------------------------------- read
+    const addresses = targets.map((t) => t.address);
+    const subRanges: [number, number][] = [];
+    for (let lo = from; lo <= to; lo += network.readers.rpcLogRange) {
+      subRanges.push([lo, Math.min(lo + network.readers.rpcLogRange - 1, to)]);
+    }
+    chunksPlanned = subRanges.length;
+
+    const union = new Map<string, any>();
+    const answered = new Set<string>();
+    const cap = network.readers.rpcLogResultCap;
+    for (const [lo, hi] of subRanges) {
+      const answers: EndpointAnswer[] = [];
+      for (const url of urls) {
+        answers.push(await getLogsFrom(url, addresses, lo, hi));
+        await sleep(CONFIG.RPC_PAUSE_MS);
+      }
+      const good = answers.filter((a) => a.ok);
+      if (good.length === 0) {
+        skipped = [[lo, to]];
+        throw new Error(
+          `sub-range ${lo}..${hi}: every endpoint failed | ` + answers.map((a) => `${a.url}: ${a.error}`).join(" | ")
+        );
+      }
+      // A result at or above the measured per-response cap is a truncation, not an answer.
+      if (cap !== null && good.some((a) => a.logs.length >= cap)) {
+        skipped = [[lo, to]];
+        throw new Error(
+          `sub-range ${lo}..${hi}: an endpoint returned ${Math.max(...good.map((a) => a.logs.length))} logs ` +
+          `against a measured per-response cap of ${cap}, so the answer may be truncated and is refused`
+        );
+      }
+      for (const a of good) {
+        answered.add(a.url);
+        for (const l of a.logs) union.set(keyOfRpcLog(l), l);
+      }
+      chunksOk += 1;
+    }
+    const answeredUrls = urls.filter((u) => answered.has(u));
+    sourceId = `rpc:${hostsOf(answeredUrls)}`;
+    logsSeen = union.size;
+
+    // ---------------------------------------------------------------------------- compare
+    const [window] = windowsForDays([day], CONFIG.MERGE_PADDING_DAYS);
+    const stored = await storedLogKeys(network.chainId, from, to, window);
+    const missing = [...union.entries()].filter(([k]) => !stored.has(k)).map(([, l]) => l);
+    const alreadyStored = union.size - missing.length;
+    // For the record only: stored logs in the range that no url returned, a measure of RPC false
+    // zeros. A run limited with --addresses counts the other contracts' stored logs here too.
+    let noUrlReturned = 0;
+    for (const k of stored) if (!union.has(k)) noUrlReturned += 1;
+
+    // ----------------------------------------------------------------------------- insert
+    if (missing.length > 0) {
+      const hydrated = await hydrateLogs(answeredUrls, missing);
+      if (!hydrated.ok) throw new Error(`HYDRATION_FAILED ${hydrated.reason}`);
+
+      const chunk: ChunkResult = {
+        fromBlock: from, toBlock: to, ok: true,
+        logs: missing.map((l) => ({
+          blockNumber: Number(l.blockNumber),
+          blockHash: l.blockHash,
+          transactionHash: l.transactionHash,
+          transactionIndex: Number(l.transactionIndex),
+          logIndex: Number(l.logIndex),
+          address: l.address,
+          data: l.data,
+          topics: Array.isArray(l.topics) ? l.topics : [],
+          removed: typeof l.removed === "boolean" ? l.removed : null,
+        })),
+        transactions: hydrated.transactions, blocks: hydrated.blocks,
+        nextBlock: to + 1, archiveHeight: head, rollbackGuard: null,
+        sourceKind: "rpc", sourceId, attempts: [], ms: 0,
+      };
+      normaliseChunk(chunk);
+
+      const ctx = {
+        chainId: network.chainId, captureId, runId: RUN_ID,
+        sourceKind: "rpc" as const, sourceId,
+        // One source enumerated these rows, so C. Under-claiming is the safe direction.
+        assurance: "C" as const,
+        headAtCapture: head, ingestedAt: nowIso(),
+      };
+      writer = makeChainWriter(network);
+      for (const t of targets) {
+        const mine = projectChunk(chunk, { address: t.address, fromBlock: from, toBlock: to });
+        if (mine.logs.length === 0) continue;
+        writer.offer(captureId, rawLogRows(mine, ctx, eraIndexFor(t.chainId, t.address)), transactionRows(mine, ctx));
+      }
+      await writer.save();
+    }
+
+    // ---------------------------------------------------------------------------- record
+    const message =
+      `RESCAN of ${day} blocks ${from}..${to}: rpc returned ${union.size} log(s), ${alreadyStored} already ` +
+      `stored, ${missing.length} missing and inserted, ${noUrlReturned} stored log(s) no url returned`;
+    recorded = true;
+    for (const row of coverageRows("complete", message)) await recordCoverage(row);
+
+    if (missing.length === 0) {
+      log.info(message, { captureId });
+      return [];
+    }
+
+    const perContract = new Map<string, number>();
+    for (const l of missing) {
+      const a = String(l.address).toLowerCase();
+      perContract.set(a, (perContract.get(a) ?? 0) + 1);
+    }
+    const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+    log.error(
+      `RESCAN_FOUND_MISSING: ${missing.length} log(s) on ${network.name} for ${day} were not stored by the ` +
+      `first read and have been inserted. ${message}`,
+      { captureId, perContract: Object.fromEntries(sorted) },
+    );
+    // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
+    try {
+      await alertRescanFoundMissing(RUN_ID, network.name, day, sorted, readerFor(network).id);
+    } catch (e: any) {
+      log.error(`Could not send the re-scan alert for ${network.name} on ${day}: ${e.message}`);
+    }
+    return [];
+  } catch (e: any) {
+    const where = range ? `${range.from}..${range.to}` : "unknown";
+    const detail = `RESCAN_FAILED: ${day} blocks ${where}: ${String(e?.message ?? e)}`;
+    log.error(detail);
+    if (range && !recorded) {
+      // The range is known, so say it was looked at and not finished. A failure to record the
+      // failure is logged and never allowed to replace it. Not when the success rows were already
+      // being written: a second set under the same capture ids would contradict the first.
+      try {
+        for (const row of coverageRows("incomplete", detail)) await recordCoverage(row);
+      } catch (e2: any) {
+        log.error(`Could not record the coverage rows for a failed re-scan: ${e2.message}`, { capture: captureId });
+      }
+    }
+    return [unit("failed", RAW_LOGS_TABLE, detail, {
+      chainId: network.chainId, fromBlock: range?.from, toBlock: range?.to,
+    })];
+  }
+}

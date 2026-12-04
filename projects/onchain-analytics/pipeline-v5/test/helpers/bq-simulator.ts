@@ -49,7 +49,8 @@ export interface SimulatedTable {
 
 export interface SimulatedStatement {
   kind:
-    | "count_matched" | "select_present_keys" | "select_reorg_keys" | "merge" | "drop" | "select_max_ts"
+    | "count_matched" | "select_present_keys" | "select_reorg_keys" | "select_stored_keys"
+    | "merge" | "drop" | "select_max_ts"
     | "create_table" | "insert" | "select_coverage" | "duplicate_report" | "update_assurance"
     | "other";
   sql: string;
@@ -255,6 +256,25 @@ export class BigQuerySimulator implements BigQueryClientLike {
     if (/^\s*SELECT\s+T\.\w+/i.test(sql) && !/COUNT\(\*\)/i.test(sql) && /block_hash\s*!=/i.test(sql)) {
       this.statements.push({ kind: "select_reorg_keys", sql });
       return [this.reorgKeyRows(sql)];
+    }
+
+    // `storedLogKeys`: the key of every stored row of one chain inside a block range and a window.
+    // The three filters are read from the statement and its parameters, so a statement that lost
+    // one of them would return rows this does not.
+    if (/^\s*SELECT\s+tx_hash,\s*log_index\s+FROM\b/i.test(sql)) {
+      this.statements.push({ kind: "select_stored_keys", sql, params: request.params });
+      const p = (request.params ?? {}) as Record<string, any>;
+      const table = /FROM\s+(\S+)\s+T\b/i.exec(sql)?.[1];
+      const w = BigQuerySimulator.window(sql);
+      if (!table || !w || !/T\.chain_id\s*=\s*@chainId/.test(sql) || !/T\.block_number\s+BETWEEN\s+@from\s+AND\s+@to/.test(sql)) {
+        throw new Error(`SIM_UNEXPECTED_STORED_KEYS:\n${sql}`);
+      }
+      return [this.rowsOf(BigQuerySimulator.baseName(table))
+        .filter((r) =>
+          Number(r.chain_id) === Number(p.chainId) &&
+          Number(r.block_number) >= Number(p.from) && Number(r.block_number) <= Number(p.to) &&
+          this.inWindow(r, w))
+        .map((r) => ({ tx_hash: r.tx_hash, log_index: r.log_index }))];
     }
 
     if (/AS distinct_keys/i.test(sql) && /COUNT\(\*\) OVER \(PARTITION BY/i.test(sql)) {
