@@ -81,6 +81,45 @@ export async function getChainTip(network: NetworkConfig): Promise<number | null
   return Math.min(...heads);
 }
 
+/**
+ * The finalized block the chain's own RPC urls report, for a chain that publishes the tag.
+ *
+ * EVERY URL IS ASKED, and the LOWEST answer is taken, for the same reason the head is the minimum
+ * above: the block every endpoint agrees is final is the only one that can be relied on, and the
+ * urls do not report the same block at the same moment. A url that fails, returns null for the tag
+ * or returns something that is not a block number is no answer, and its error is kept. So is a
+ * block number of zero or below, and a block more than FINALIZED_MAX_LAG_SECONDS behind `head`
+ * (in blocks, by the chain's blocksPerDay): the lowest answer wins, so one node stuck in the past
+ * would otherwise end every range before it starts. When no url answers, `block` is null and the
+ * caller refuses to read, because a bound that cannot be known is not a bound.
+ */
+export async function getFinalizedBlock(
+  network: NetworkConfig,
+  head: number
+): Promise<{ block: number | null; errors: string[] }> {
+  const answers: number[] = [];
+  const errors: string[] = [];
+  const maxLag = Math.round(CONFIG.FINALIZED_MAX_LAG_SECONDS * network.blocksPerDay / 86_400);
+  for (const url of network.readers.rpcUrls) {
+    const host = new URL(url).host;
+    const r = await callRotating([url], 0, "eth_getBlockByNumber", ["finalized", false]);
+    errors.push(...r.errors);
+    if (r.ok) {
+      let n = Number.NaN;
+      try { n = Number(BigInt(String(r.result?.number))); } catch { /* counted as unusable below */ }
+      if (!Number.isFinite(n) || n <= 0) {
+        errors.push(`${host}: unusable finalized block ${JSON.stringify(r.result).slice(0, 100)}`);
+      } else if (head - n > maxLag) {
+        errors.push(`${host}: finalized block ${n} is ${head - n} blocks behind head ${head}, more than the ${maxLag} allowed`);
+      } else {
+        answers.push(n);
+      }
+    }
+    await sleep(CONFIG.RPC_PAUSE_MS);
+  }
+  return { block: answers.length === 0 ? null : Math.min(...answers), errors };
+}
+
 /** One endpoint's answer for one window, with errors counted separately from results. */
 interface EndpointAnswer {
   url: string;
