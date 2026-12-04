@@ -50,6 +50,7 @@ import {
 import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./coverage.js";
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
+import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
 import { nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
@@ -1391,12 +1392,31 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
     // called the reader once per contract over overlapping ranges, while every reader in this
     // codebase has always accepted a list of addresses.
     try {
-      for (const outcome of await captureChain(network, targets, opts)) {
+      const captured = await captureChain(network, targets, opts);
+      for (const outcome of captured) {
         summary.add(outcome);
         // Only the log grain feeds this counter. It is persisted as `totalRowsMerged` and has
         // always meant RawLogs rows; adding the transaction rows to it would change what a
         // shipped column means rather than report a new fact.
         if (outcome.grain === RAW_LOGS_TABLE) totalRows += outcome.rows;
+      }
+
+      // THE PREVIOUS DAY, READ AGAIN FROM THE CHAIN'S SECOND SOURCE, inside this try so the duplicate
+      // check below covers the rows it writes. Only a daily run with no explicit range, on a chain
+      // that names a second source, and only when the capture left nothing unfinished: a run that is
+      // already failing, or that read nothing, has no settled range to look again at. A skip is
+      // logged and adds no unit. A re-scan that finds logs is not a failure; one that cannot run is
+      // (rescan.ts).
+      if (
+        opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined &&
+        network.readers.rescanSource !== null
+      ) {
+        const plan = rescanPlanFor(captured);
+        if ("skip" in plan) {
+          log.warn(`Re-scan of the previous day skipped on ${network.name}: ${plan.skip}`);
+        } else {
+          for (const outcome of await rescanPreviousDay(network, targets, plan.captureEnd)) summary.add(outcome);
+        }
       }
     } finally {
       // The chain's save ends with the duplicate check over the days it wrote, whether or not the
