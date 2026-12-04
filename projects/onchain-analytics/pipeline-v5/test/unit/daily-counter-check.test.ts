@@ -143,6 +143,8 @@ interface Scenario {
   failing?: string[];
   /** Overrides for what the primary source reports about its own read. */
   primaryResult?: (from: number, to: number) => Partial<FetchResult>;
+  /** What the contract answers for currentDay(), when a lagging state endpoint is simulated. */
+  currentDay?: number;
 }
 
 /** The fake chain over the wire, the primary reader and the tip. */
@@ -152,7 +154,7 @@ function arrange(s: Scenario = {}) {
   const guard = (method: string): void => {
     if (failing.has(method)) throw new Error(`simulated ${method} outage`);
   };
-  const currentDay = dayOf(Date.parse(RUN_AT) / 1000, PERIOD_START);
+  const currentDay = s.currentDay ?? dayOf(Date.parse(RUN_AT) / 1000, PERIOD_START);
 
   setWorkerRunner(async (req: any) => {
     if (req.op === "height") return { ok: true, height: HEAD, ms: 1 };
@@ -396,6 +398,42 @@ describe("a daily run ends with the contract counter check", () => {
     expect(captureExitCodeFor(result.summary)).toBe(1);
   });
 
+  it("5c. a day the run's own read of the contract did not reach is not checked", async () => {
+    // The run starts at 15:30 UTC, so the time margin alone would allow the day that ended at noon.
+    // But this run's read of the UBIScheme ended at the fixture's finalized block, about 01:43 UTC
+    // the same day (a finalized block hours behind, which the finality guard accepts up to 12 hours),
+    // so that day's claims after 01:43 were not read and must not be judged.
+    const at = "2026-06-10T15:30:00Z";
+    await startAt(at);
+    const D = protocolDay(at);
+    const { recorder, ledger } = arrange();
+    agreeingDay(D - 3, [100n], ledger);
+    agreeingDay(D - 2, [100n], ledger);
+
+    const result = await runPipeline(DAILY);
+
+    const readEnd = tsOf(HEAD - 100);
+    expect(dayWindow(D - 1, PERIOD_START)[1], "day D - 1 ended after the read end").toBeGreaterThan(readEnd);
+    expect(claimerDaysAsked(recorder), "only days that ended before this run's read end").toEqual([D - 3, D - 2]);
+    expect(counterUnits(result.summary)).toHaveLength(0);
+  });
+
+  it("5d. a requested day the contract read did not compare fails the run as unreadable", async () => {
+    // A lagging state endpoint pins the contract while day D - 1 is still its current day, so the
+    // comparison drops D - 1. The older day matching must not let the run pass unchecked.
+    const D = protocolDay(RUN_AT);
+    const { ledger } = arrange({ currentDay: D - 1 });
+    agreeingDay(D - 2, [100n], ledger);
+
+    const result = await runPipeline(DAILY);
+
+    const units = counterUnits(result.summary);
+    expect(units).toHaveLength(1);
+    expect(units[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:"), units[0].detail).toBe(true);
+    expect(units[0].detail).toContain(`day ${D - 1}`);
+    expect(captureExitCodeFor(result.summary)).toBe(1);
+  });
+
   it("6a. the verify command with named days does not scan for the newest timestamp", async () => {
     const D = protocolDay(RUN_AT);
     const { ledger } = arrange();
@@ -619,7 +657,9 @@ describe("CONTROLS: when the counter check must not run", () => {
     expect(invites, "the fixture needs XDC's second oracle").toBeDefined();
     const { recorder } = arrange();
     const summary = new RunSummary();
-    summary.add(unit("completed", RAW_LOGS_TABLE, "done", { chainId: NETWORKS.XDC.chainId, address: xdcUbi.address }));
+    summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.XDC.chainId, address: xdcUbi.address, fromBlock: FIRST, toBlock: HEAD - 100,
+    }));
 
     await checkCountersAfterDaily([NETWORKS.XDC], summary, new Date(RUN_AT));
 

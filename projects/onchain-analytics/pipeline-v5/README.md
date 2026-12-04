@@ -351,7 +351,10 @@ successful production canary.
   (`readers.rescanSource` is `null`).
 - **The counter check compares what the warehouse holds, not what the run wrote.** It looks at the two most recent
   protocol days that ended at least `COUNTER_CHECK_SETTLE_HOURS` (default 3) before the run started, which is longer than
-  the 97 minute read lag, so a day still being read is not judged. A warehouse that has never held those two days (a
+  the 97 minute read lag, so a day still being read is not judged. When this run's read of the UBIScheme ended earlier
+  than that (the finalized block can lag by up to 12 hours), the days are chosen from the timestamp of the block the read
+  ended at instead. Both days must be compared: a day the contract read leaves out (a state endpoint behind the chain)
+  fails the run as `COUNTER_CHECK_UNREADABLE`. A warehouse that has never held those two days (a
   fresh sandbox, or a run that is more than a day behind) reports them `missing` and the run fails until they are read.
   It runs only in a `daily` run with no `--from` and `--to`, and only for a chain whose capture, re-scan and duplicate
   check left no failed, incomplete or refused unit, and that read the UBIScheme itself in this run (a run limited with
