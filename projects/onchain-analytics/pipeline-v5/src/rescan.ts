@@ -281,17 +281,35 @@ export async function rescanPreviousDay(
     const union = new Map<string, any>();
     const answered = new Set<string>();
     const cap = network.readers.rpcLogResultCap;
+    const headByHost = new Map(heads.heads.map(({ host, head: endpointHead }) => [host, endpointHead]));
     for (const [lo, hi] of subRanges) {
       const answers: EndpointAnswer[] = [];
       for (const url of urls) {
         answers.push(await getLogsFrom(url, addresses, lo, hi));
         await sleep(CONFIG.RPC_PAUSE_MS);
       }
-      const good = answers.filter((a) => a.ok);
+      const good = answers.filter((a) => {
+        const endpointHead = headByHost.get(new URL(a.url).host);
+        return a.ok && endpointHead !== undefined && endpointHead >= hi;
+      });
       if (good.length === 0) {
         skipped = [[lo, to]];
+        const excluded = answers
+          .filter((a) => a.ok)
+          .map((a) => {
+            const host = new URL(a.url).host;
+            const endpointHead = headByHost.get(host);
+            return endpointHead === undefined
+              ? `${host} (no usable head was reported)`
+              : `${host} (reported head ${endpointHead}, below sub-range end ${hi})`;
+          });
+        const errors = answers
+          .filter((a) => !a.ok)
+          .map((a) => `${a.url}: ${a.error}`)
+          .join(" | ");
         throw new Error(
-          `sub-range ${lo}..${hi}: every endpoint failed | ` + answers.map((a) => `${a.url}: ${a.error}`).join(" | ")
+          `sub-range ${lo}..${hi}: every endpoint failed or was below its reported head; ` +
+          `excluded successful responses: ${excluded.join(", ") || "none"}; endpoint errors: ${errors || "none"}`
         );
       }
       // A result at or above the measured per-response cap is a truncation, not an answer.
