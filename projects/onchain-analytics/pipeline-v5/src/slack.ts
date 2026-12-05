@@ -87,6 +87,40 @@ export async function alertDuplicateKeys(
   });
 }
 
+/**
+ * The previous-day re-scan found logs the first read left out, and inserted them. Not a failure:
+ * the day is complete after the insert and the run exits as it would have. The alert is what makes
+ * the first source's miss visible, so someone can check the day with `verify`.
+ */
+export async function alertRescanFoundMissing(
+  runId: string,
+  network: string,
+  day: string,
+  perContract: Map<string, number> | Record<string, number>,
+  primarySource: string
+): Promise<void> {
+  const entries = perContract instanceof Map ? [...perContract.entries()] : Object.entries(perContract);
+  const total = entries.reduce((n, [, count]) => n + count, 0);
+  const headline = `:warning: Re-scan found ${total} missing log(s) on ${network} for ${day}`;
+  await postToSlack({
+    text: headline,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: [
+            headline,
+            `Run ${runId}`,
+            ...entries.map(([address, count]) => `${address}: ${count}`),
+            `They were inserted. The first read (${primarySource}) missed them; check the day with verify`,
+          ].join("\n"),
+        },
+      },
+    ],
+  });
+}
+
 export async function alertStaleness(
   tableId: string,
   network: string,

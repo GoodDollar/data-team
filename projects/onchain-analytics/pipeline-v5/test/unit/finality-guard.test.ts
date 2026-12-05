@@ -45,8 +45,14 @@ const BACKFILL = { mode: "backfill" as const, chains: ["CELO"], addresses: [A, B
 
 let sim: BigQuerySimulator;
 let confirmBefore: boolean;
+let rescanBefore: typeof NETWORKS.CELO.readers.rescanSource;
 
 beforeEach(async () => {
+  // These tests are about where the capture's read stops. A daily run now also re-reads the
+  // previous day from Celo's rpc urls (previous-day-rescan.test.ts), which this file's wire
+  // recorder does not answer, so the re-scan is switched off here.
+  rescanBefore = NETWORKS.CELO.readers.rescanSource;
+  NETWORKS.CELO.readers.rescanSource = null;
   sim = new BigQuerySimulator();
   sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, []);
   sim.defineTable(TRANSACTIONS_TABLE, TRANSACTIONS_COLUMNS, []);
@@ -69,6 +75,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  NETWORKS.CELO.readers.rescanSource = rescanBefore;
   CONFIG.CONFIRM_EMPTY_CHUNKS = confirmBefore;
   vi.restoreAllMocks();
   resetAdapters();

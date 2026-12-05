@@ -210,6 +210,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("XDC_RPC_LOG_RANGE", 1_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "HyperSync answers. Two archive RPC operators agreed on every call in a 1,500 call run, so " +
         "grade A is obtainable here. rpc.xinfin.network and erpc.xinfin.network now answer HTTP 403.",
@@ -261,6 +263,10 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("CELO_RPC_LOG_RANGE", 5_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // The previous UTC day is re-read from the public rpc urls above after each daily capture
+      // (rescan.ts). They are the only other free source, and forno's false zeros above mean the
+      // re-scan can miss what HyperSync missed: it is a second look, not proof.
+      rescanSource: "rpc",
       notes:
         "HyperSync answers. forno's false-zero rate is a function of RANGE AGE, not width and not " +
         "answer size, and was measured at 30 percent one day and 70 percent the next on the " +
@@ -319,6 +325,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       // window measured was 50,000 blocks returning 9,669 logs in about 2.5 seconds.
       rpcLogResultCap: 20_000,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "No HyperSync index exists. Enumeration is by RPC, and the two operators agreed exactly at " +
         "every workable window tested, 9669/9669, 2666/2666 and 241/241, so their independence " +
@@ -353,6 +361,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("ETH_RPC_LOG_RANGE", 50_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "No HyperSync index. Two independent full-range RPC readers agreed exactly. Several " +
         "endpoints on this chain PRUNE THE TRANSACTION INDEX, returning null from both transaction " +
