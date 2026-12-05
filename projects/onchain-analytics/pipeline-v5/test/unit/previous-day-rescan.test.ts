@@ -117,6 +117,8 @@ interface Scenario {
   primaryResult?: (from: number, to: number) => Partial<FetchResult>;
   /** Methods that fail on every url, by method name. */
   failing?: string[];
+  /** Urls whose log requests fail while other urls keep answering. */
+  failingLogsUrls?: string[];
   /** One url that lags: it reports this head, has no block above it and no finalized block. */
   staleUrl?: { url: string; head: number };
   /** Every url lags: each reports this head and has no block above it (the finalized tag still answers). */
@@ -129,6 +131,7 @@ function arrange(s: Scenario = {}) {
   const primaryLogs = s.primaryLogs ?? [L1];
   const rpcLogs = s.rpcLogs ?? [L1, L2];
   const failing = new Set(s.failing ?? []);
+  const failingLogsUrls = new Set(s.failingLogsUrls ?? []);
 
   setWorkerRunner(async (req: any) => {
     if (req.op === "height") return { ok: true, height: tip, ms: 1 };
@@ -155,12 +158,14 @@ function arrange(s: Scenario = {}) {
         if (n > headOf(url)) return null;
         return { number: hex(n), hash: hash32(`b${n}`), timestamp: hex(tsOf(n)) };
       },
-      eth_getLogs: (params: unknown[]) => {
+      eth_getLogs: (params: unknown[], url: string) => {
         guard("eth_getLogs");
+        if (failingLogsUrls.has(url)) throw new Error("RPC_TIMEOUT: simulated eth_getLogs outage");
         const f = params[0] as { address: string | string[]; fromBlock: string; toBlock: string };
         const wanted = new Set((Array.isArray(f.address) ? f.address : [f.address]).map((a) => a.toLowerCase()));
         const lo = Number(f.fromBlock);
         const hi = Number(f.toBlock);
+        if (stale(url) && hi > headOf(url)) return [];
         return rpcLogs
           .filter((l) => l.block >= lo && l.block <= hi && wanted.has(l.address))
           .map((l) => ({
@@ -379,6 +384,30 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(rescanCoverage(RAW_LOGS_TABLE)[0].status).toBe("complete");
     expect(warnings.mock.calls.map((c) => String(c[0])).join(" | "), "the lagging url is named")
       .toContain(`${new URL(CELO_URLS[0]).host} reports head ${staleHead}`);
+  });
+
+  it("4f. an empty answer from a lagging url cannot cover a sub-range when current urls fail", async () => {
+    const staleHead = FIRST + 40_000;
+    const { recorder } = arrange({
+      staleUrl: { url: CELO_URLS[0], head: staleHead },
+      failingLogsUrls: CELO_URLS.slice(1),
+    });
+
+    const result = await runPipeline(DAILY);
+
+    const failures = result.summary.units.filter((u) => u.kind === "failed" && u.detail.includes("RESCAN_FAILED"));
+    expect(failures, "the re-scan fails when only the stale url returns a result").toHaveLength(1);
+    expect(failures[0].detail).toContain("every endpoint failed or was below its reported head");
+    expect(failures[0].detail).toContain(
+      `${new URL(CELO_URLS[0]).host} (reported head ${staleHead}, below sub-range end`
+    );
+    expect(failures[0].detail).toContain("RPC_TIMEOUT");
+    expect(captureExitCodeFor(result.summary)).toBe(1);
+    expect(recorder.of("eth_getLogs").length).toBeGreaterThan(0);
+
+    const [coverage] = rescanCoverage(RAW_LOGS_TABLE);
+    expect(coverage.status).toBe("incomplete");
+    expect(coverage.error_message).toContain("below its reported head");
   });
 
   it("4d. every url's head below this run's capture end fails the re-scan, never shortens it", async () => {
