@@ -131,7 +131,13 @@ export async function reconcileDaily(
   const periodStart = ps.value;
 
   const cd = await readCurrentDay(network, oracle.address, block);
-  const currentDay = cd.ok && cd.value !== null ? cd.value : null;
+  if (!cd.ok || cd.value === null) {
+    throw new Error(
+      `COUNTER_CHECK_UNREADABLE: Cannot read currentDay() on ${network.name} at pinned block ${block}: ` +
+      `${cd.errors.join("; ") || "no usable value"}`
+    );
+  }
+  const currentDay = cd.value;
 
   // Interior days only, unless the caller named days explicitly. The first and last day the
   // warehouse covers are partial by construction and would show a false gap.

@@ -145,6 +145,8 @@ interface Scenario {
   primaryResult?: (from: number, to: number) => Partial<FetchResult>;
   /** What the contract answers for currentDay(), when a lagging state endpoint is simulated. */
   currentDay?: number;
+  /** Makes only the currentDay() getter fail; periodStart() and daily counters remain readable. */
+  failingCurrentDay?: boolean;
 }
 
 /** The fake chain over the wire, the primary reader and the tip. */
@@ -175,7 +177,10 @@ function arrange(s: Scenario = {}) {
         guard("eth_call");
         const data = String((params[0] as { data: string }).data);
         if (data.startsWith(SEL.periodStart)) return "0x" + word(PERIOD_START);
-        if (data.startsWith(SEL.currentDay)) return "0x" + word(currentDay);
+        if (data.startsWith(SEL.currentDay)) {
+          if (s.failingCurrentDay) throw new Error("simulated currentDay() outage");
+          return "0x" + word(currentDay);
+        }
         const day = Number(BigInt("0x" + data.slice(10)));
         const entry = ledger.get(day) ?? { claimers: 0, amountRaw: 0n };
         if (data.startsWith(SEL.getClaimerCount)) return "0x" + word(entry.claimers);
@@ -293,6 +298,19 @@ describe("a daily run ends with the contract counter check", () => {
     expect(units[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:")).toBe(true);
     expect(captureExitCodeFor(result.summary), "exit 1").toBe(1);
     expect(counterAlerts(), "the run's own failure alert carries it").toHaveLength(0);
+  });
+
+  it("3b. a failed currentDay() getter is unreadable before daily counters are read", async () => {
+    const { recorder } = arrange({ failingCurrentDay: true });
+
+    const result = await runPipeline(DAILY);
+
+    const units = counterUnits(result.summary);
+    expect(units, "one failed unit").toHaveLength(1);
+    expect(units[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:")).toBe(true);
+    expect(units[0].detail).toContain("currentDay()");
+    expect(claimerDaysAsked(recorder), "no day counter is read without a current day").toEqual([]);
+    expect(captureExitCodeFor(result.summary), "exit 1").toBe(1);
   });
 
   it("4. the warehouse side reads a literal window, not the all-history view", async () => {
