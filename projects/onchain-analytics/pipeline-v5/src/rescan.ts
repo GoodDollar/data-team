@@ -383,8 +383,19 @@ export async function rescanPreviousDay(
         const mine = projectChunk(chunk, { address: t.address, fromBlock: from, toBlock: to });
         if (mine.logs.length === 0) continue;
         const rows = rawLogRows(mine, ctx, eraIndexFor(t.chainId, t.address));
+        const txRows = transactionRows(mine, ctx);
+        const txRowsByHash = new Map(txRows.map((row) => [String(row.tx_hash).toLowerCase(), row]));
+        for (const entry of mine.logs) {
+          const txHash = String(entry.transactionHash).toLowerCase();
+          const txRow = txRowsByHash.get(txHash);
+          if (!txRow || Number(txRow.block_number) !== Number(entry.blockNumber)) {
+            throw new Error(
+              `MISSING_TRANSACTIONS: log ${txHash} at block ${entry.blockNumber} has no writable transaction row`
+            );
+          }
+        }
         offeredLogs.push(...rows);
-        writer.offer(captureId, rows, transactionRows(mine, ctx));
+        writer.offer(captureId, rows, txRows);
       }
       await writer.save();
     }
@@ -400,13 +411,6 @@ export async function rescanPreviousDay(
       `stored, ${missing.length} missing, ${inserted} inserted, ${txInserted} transaction(s) inserted, ` +
       `${noUrlReturned} stored log(s) no url returned` +
       tail;
-    // Each grain is marked only once its row is written, so a failure part way records the grain
-    // still missing a row and never writes a second, contradicting row for one already written.
-    for (const row of coverageRows("complete", message)) {
-      await recordCoverage(row);
-      recorded.add(row.targetTable);
-    }
-
     if (inserted === 0) {
       if (missing.length > 0) {
         log.warn(
@@ -417,29 +421,35 @@ export async function rescanPreviousDay(
       } else {
         log.info(message, { captureId });
       }
-      return done([]);
+    } else {
+      // Per contract, only the logs the save actually inserted: a log the compare called missing can
+      // still be skipped by the save.
+      const insertedKeys = writer!.insertedLogKeys();
+      const perContract = new Map<string, number>();
+      for (const row of offeredLogs) {
+        if (!insertedKeys.has(mergeKeyOf(RAW_LOGS_TABLE, row))) continue;
+        const a = String(row.contract_address).toLowerCase();
+        perContract.set(a, (perContract.get(a) ?? 0) + 1);
+      }
+      const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+      log.error(
+        `RESCAN_FOUND_MISSING: ${inserted} log(s) on ${network.name} for ${day} were not stored by the ` +
+        `first read and have been inserted. ${message}`,
+        { captureId, perContract: Object.fromEntries(sorted) },
+      );
+      // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
+      try {
+        await alertRescanFoundMissing(RUN_ID, network.name, day, sorted, readerFor(network).id);
+      } catch (e: any) {
+        log.error(`Could not send the re-scan alert for ${network.name} on ${day}: ${e.message}`);
+      }
     }
 
-    // Per contract, only the logs the save actually inserted: a log the compare called missing can
-    // still be skipped by the save.
-    const insertedKeys = writer!.insertedLogKeys();
-    const perContract = new Map<string, number>();
-    for (const row of offeredLogs) {
-      if (!insertedKeys.has(mergeKeyOf(RAW_LOGS_TABLE, row))) continue;
-      const a = String(row.contract_address).toLowerCase();
-      perContract.set(a, (perContract.get(a) ?? 0) + 1);
-    }
-    const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
-    log.error(
-      `RESCAN_FOUND_MISSING: ${inserted} log(s) on ${network.name} for ${day} were not stored by the ` +
-      `first read and have been inserted. ${message}`,
-      { captureId, perContract: Object.fromEntries(sorted) },
-    );
-    // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
-    try {
-      await alertRescanFoundMissing(RUN_ID, network.name, day, sorted, readerFor(network).id);
-    } catch (e: any) {
-      log.error(`Could not send the re-scan alert for ${network.name} on ${day}: ${e.message}`);
+    // Each grain is marked only once its row is written, so a failure part way records the grain
+    // still missing a row and never writes a second, contradicting row for one already written.
+    for (const row of coverageRows("complete", message)) {
+      await recordCoverage(row);
+      recorded.add(row.targetTable);
     }
     return done([]);
   } catch (e: any) {
