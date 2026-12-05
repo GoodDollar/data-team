@@ -177,7 +177,9 @@ export async function checkCountersAfterDaily(
       log.info(`Counter check: no contract counter on ${network.name}, so nothing to compare`);
       continue;
     }
-    if (chainsIngestedCleanly(summary, [network]).length === 0) {
+    const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
+    const pendingDays = pendingCounterCheckDays?.get(pendingKey) ?? [];
+    if (pendingDays.length === 0 && chainsIngestedCleanly(summary, [network]).length === 0) {
       const problem = summary.units.find((u) =>
         u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
       log.warn(
@@ -193,40 +195,45 @@ export async function checkCountersAfterDaily(
         u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
         (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
       .map((u) => u.toBlock as number);
-    if (readEnds.length === 0) {
+    if (readEnds.length === 0 && pendingDays.length === 0) {
       log.warn(
         `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
         `(a run limited with --addresses, or nothing left to fetch for it), so its claims were not read`
       );
       continue;
     }
-    // Where this run's read of the contract ended, as a time: the block's own timestamp, never a
-    // block-rate conversion. Not knowing it means not knowing which days were read.
-    const readEnd = Math.max(...readEnds);
-    const endBlock = await callRotating(network.readers.rpcUrls, 0, "eth_getBlockByNumber", ["0x" + readEnd.toString(16), false]);
-    const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
-    if (!Number.isFinite(readEndSeconds)) {
-      const detail =
-        `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
-        `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
-      log.error(detail);
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
-        chainId: network.chainId, step: "counter_check",
-        source: `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`,
-      }));
-      continue;
-    }
-    const selectedDays = counterCheckDays(oracle, runStartedAt, readEndSeconds);
-    const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
-    const days = [...new Set([...(pendingCounterCheckDays?.get(pendingKey) ?? []), ...selectedDays])].sort((a, b) => a - b);
-    pendingCounterCheckDays?.set(pendingKey, days);
-    if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
-      log.warn(
-        `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
-        `(${new Date(readEndSeconds * 1000).toISOString()}), earlier than the settle margin, so the days are ` +
-        `chosen from the read end: ${days.join(", ")}`
+    let selectedDays: number[] = [];
+    if (readEnds.length > 0) {
+      // Where this run's read of the contract ended, as a time: the block's own timestamp, never a
+      // block-rate conversion. Not knowing it means not knowing which days were read.
+      const readEnd = Math.max(...readEnds);
+      const endBlock = await callRotating(
+        network.readers.rpcUrls, 0, "eth_getBlockByNumber", ["0x" + readEnd.toString(16), false],
       );
+      const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
+      if (!Number.isFinite(readEndSeconds)) {
+        const detail =
+          `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
+          `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
+        log.error(detail);
+        units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+          chainId: network.chainId, step: "counter_check",
+          source: `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`,
+        }));
+        continue;
+      }
+      selectedDays = counterCheckDays(oracle, runStartedAt, readEndSeconds);
+      if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
+        log.warn(
+          `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
+          `(${new Date(readEndSeconds * 1000).toISOString()}), earlier than the settle margin, so the days are ` +
+          `chosen from the read end: ${selectedDays.join(", ")}`
+        );
+      }
     }
+    const days = [...new Set([...pendingDays, ...selectedDays])].sort((a, b) => a - b);
+    if (days.length === 0) continue;
+    pendingCounterCheckDays?.set(pendingKey, days);
 
     let report: VerificationReport;
     try {

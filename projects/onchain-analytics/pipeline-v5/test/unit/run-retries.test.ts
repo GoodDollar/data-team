@@ -917,6 +917,62 @@ describe("every attempt gets the first attempt's start", () => {
     expect(counterStarts).toEqual(["2026-06-09T23:50:00.000Z", "2026-06-09T23:50:00.000Z"]);
   });
 
+  it("retries a failed re-scan when the next finalized bound regresses below the capture frontier", async () => {
+    useFakeTime("2026-06-10T03:00:00Z");
+    const { runDailyWithRetries } = await retry();
+    await ensureInfraTables();
+    sim.rowsOf("IngestionCoverage").push({
+      capture_id: "seed-a", run_id: "seed-run", chain_id: CELO_CHAIN_ID, target_table: RAW_LOGS_TABLE,
+      contract_address: A, from_block: 1, to_block: FIRST_BLOCK - 1_000, status: "complete",
+      skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+    });
+
+    setWorkerRunner(async () => ({ ok: true, height: TIP, ms: 1 }));
+    let headCalls = 0;
+    let finalizedCalls = 0;
+    const hex = (n: number) => "0x" + n.toString(16);
+    const wire = makeWireRecorder({
+      answers: {
+        eth_blockNumber: () => {
+          headCalls += 1;
+          if (headCalls <= NETWORKS.CELO.readers.rpcUrls.length) throw new Error("RPC_TIMEOUT");
+          return hex(TIP);
+        },
+        eth_getBlockByNumber: (params: unknown[]) => {
+          if (params[0] === "finalized") {
+            const round = Math.floor(finalizedCalls / NETWORKS.CELO.readers.rpcUrls.length);
+            finalizedCalls += 1;
+            const block = round === 0
+              ? TIP - 100
+              : TIP - 6_000;
+            return { number: hex(block), hash: hash32(`finalized-${round}`) };
+          }
+          const number = Number(params[0]);
+          return number > TIP
+            ? null
+            : { number: hex(number), hash: hash32(`b${number}`), timestamp: hex(tsOf(number)) };
+        },
+        eth_getLogs: () => [],
+      },
+    });
+    setRpcTransport(wire.transport);
+    const reader = readerGiving([]);
+    const pendingRescans = new Map<number, number>();
+
+    const result = await runDailyWithRetries(
+      { ...DAILY_OPTS, addresses: [A], pendingRescanCaptureEnds: pendingRescans },
+      runPipeline,
+      async () => {},
+    );
+
+    expect(result.exitCode, "an attempt with no completed capture remains a nonzero no-op").toBe(2);
+    expect(result.attempts).toBe(2);
+    expect(result.summary.problems).toEqual([]);
+    expect(reader.called).toBe(1);
+    expect(wire.of("eth_getLogs").length, "the retry repeated the pending re-scan").toBeGreaterThan(0);
+    expect(pendingRescans.size).toBe(0);
+  });
+
   it("runPipeline uses the start it is given, and takes its own when it is given none", async () => {
     let seen: Date | null = null;
     hooks.counter = async (_chains: unknown, _summary: unknown, runStart: Date) => { seen = runStart; return []; };
@@ -1437,6 +1493,29 @@ describe("the units each part of a run makes carry a step and a source", () => {
     expect(units[0].step).toBe("counter_check");
     expect(classifyUnit(units[0]), units[0].detail).toBe("temporary");
   });
+
+  it("rechecks pending days when this attempt has no completed oracle read", async () => {
+    const { checkCountersAfterDaily } = await vi.importActual<typeof import("../../src/counter-check.js")>("../../src/counter-check.js");
+    const oracle = oraclesBefore.find((o) => o.address.toLowerCase() === UBI)!;
+    ORACLES.push(oracle);
+    const pending = new Map([[`${CELO_CHAIN_ID}:${UBI}`, [1194, 1195]]]);
+    let checkedDays: number[] = [];
+    hooks.verify = async (opts: any) => {
+      checkedDays = opts.days;
+      return {
+        outcome: "clean", checks: [{ days: opts.days.map((day: number) => ({ day })), discrepantUnits: 0 }],
+        summary: "2 days matched",
+      };
+    };
+
+    const units = await checkCountersAfterDaily(
+      [NETWORKS.CELO], new RunSummary(), new Date("2026-06-10T01:00:00Z"), pending,
+    );
+
+    expect(checkedDays).toEqual([1194, 1195]);
+    expect(units).toEqual([]);
+    expect(pending.size).toBe(0);
+  });
 });
 
 // --------------------------------------------------------------------------------- review fixes
@@ -1623,6 +1702,27 @@ describe("a coverage row that cannot be written is a coverage_write problem, not
 
     expect(result.summary.problems[0].step).toBe("read");
     expect(result.summary.problems[0].source).toBe(CELO_READER);
+  });
+
+  it("keeps the incomplete reader cause when recording coverage also fails", async () => {
+    const { classifyUnit } = await retry();
+    failStatement((sql) => /INSERT INTO\s+`[^`]*\.IngestionCoverage`/.test(sql), "Request timeout");
+    readerGiving([], {
+      complete: false, skipped: [[FROM, TO]], chunksPlanned: 1, chunksOk: 0,
+      errors: ["unexpected reader response"],
+    });
+
+    const result = await runPipeline({ ...RANGE, addresses: [A] });
+    const problems = result.summary.problems;
+
+    expect(problems).toHaveLength(2);
+    const coverageFailure = problems.find((u) => u.step === "coverage_write");
+    expect(coverageFailure).toBeDefined();
+    expect([coverageFailure?.fromBlock, coverageFailure?.toBlock]).toEqual([FROM, TO]);
+    const readFailure = problems.find((u) => u.step === "read");
+    expect(readFailure?.detail).toContain("unexpected reader response");
+    expect(classifyUnit(readFailure!)).toBe("unclassified");
+    expect(classifyUnit(problems.find((u) => u.step === "coverage_write")!)).toBe("temporary");
   });
 });
 
@@ -1976,10 +2076,24 @@ describe("11. the reorganisation warning hears of every save that flagged a susp
 
     const result = await runPipeline(RANGE);
 
-    expect(result.summary.problems.some((u) => u.detail.includes("SAVE_FAILED"))).toBe(true);
+    const saveFailure = result.summary.problems.find((u) => u.detail.includes("SAVE_FAILED"));
+    expect(saveFailure).toBeDefined();
+    expect([saveFailure?.fromBlock, saveFailure?.toBlock]).toEqual([FROM, TO]);
     expect(reorgWarnings()).toHaveLength(1);
     expect(reorgWarnings()[0]).toContain(A);
     expect(reorgWarnings()[0]).not.toContain(B);
+  });
+
+  it("warns when the RawLogs merge fails after detecting a suspect", async () => {
+    sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, [storedUnderAnotherHash(ONE_EACH[0])]);
+    failStatement((sql) => /^\s*MERGE\s+\S*RawLogs/i.test(sql), "Backend Error");
+    readerGiving([chunkOf(FROM, TO, ONE_EACH)]);
+
+    const result = await runPipeline(RANGE);
+
+    expect(result.summary.problems.some((u) => u.detail.includes("SAVE_FAILED"))).toBe(true);
+    expect(reorgWarnings()).toHaveLength(1);
+    expect(reorgWarnings()[0]).toContain(A);
   });
 
   it("a save of one capture id that holds several contracts' rows names each contract (the re-scan's shape)", async () => {
@@ -2065,6 +2179,17 @@ describe("11. an endpoint's own answer decides, and the worst answer wins", () =
       `chunk 1..2: HYDRATION_FAILED block 5: https://forno.celo.org: RPC_TIMEOUT aborted | https://celo.drpc.org: ${reverted}`,
       `COUNTER_CHECK_UNREADABLE: 1/2 compared units matched; CELO ${UBI}: day 1194: https://forno.celo.org: ${reverted}`,
     ]) expect(classifyFailure(text), text).toBe("unclassified");
+  });
+
+  it("keeps explicit counter decoding errors unclassified beside endpoint timeouts", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure(
+      `COUNTER_CHECK_UNREADABLE: timeout summary; CELO ${UBI}: day 1194: ` +
+      "DECODE Cannot convert invalid to a BigInt; forno.celo.org: RPC_TIMEOUT aborted",
+    )).toBe("unclassified");
+    expect(classifyFailure(
+      `COUNTER_CHECK_UNREADABLE: periodStart() on ${UBI} is 1, but config says 2`,
+    )).toBe("persistent");
   });
 
   it("classifies the reader's null wording and endpoint causes separated by pipes or semicolons", async () => {

@@ -258,6 +258,11 @@ export interface PipelineOpts {
    */
   pendingCounterCheckDays?: Map<string, number[]>;
   /**
+   * Retry state for the previous-day re-scan, keyed by chain id. A failed re-scan keeps the last
+   * settled capture boundary so a later attempt can retry it even when capture has no new blocks.
+   */
+  pendingRescanCaptureEnds?: Map<number, number>;
+  /**
    * Set by the retry loop: the run's end-of-run steps that belong to the whole run and not to one
    * attempt (the freshness check and the reorganisation warning) are left to `finishDailyRun`,
    * which the loop calls once after the last attempt. Left out, the run does them itself.

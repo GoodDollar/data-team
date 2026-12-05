@@ -64,6 +64,7 @@ export type FailureCategory = "temporary" | "persistent" | "unclassified";
 const PERSISTENT = new RegExp([
   "bytes billed", "maximumBytesBilled", "Access Denied", "accessDenied", "permission",
   "does not have bigquery", "HTTP_401", "HTTP_403", "http response status code 40[13]",
+  "periodStart\\(\\).*but config says",
   "invalid_grant", "default credentials",
   "unauthenticated", "SCHEMA_MISMATCH", "MERGE_KEY", "L0_9", "STAGING_NOT_SEPARATE",
   "DUPLICATE_KEYS", "COUNTER_CHECK_MISMATCH", "COUNTER_CHECK_FAILED", "RESCAN_UNSUPPORTED",
@@ -152,6 +153,10 @@ function attemptCauses(text: string): { prefix: string; causes: string[] } | nul
  * cannot make a temporary child hide an unknown or persistent endpoint/attempt cause.
  */
 export function classifyFailure(text: string): FailureCategory {
+  if (/COUNTER_CHECK_UNREADABLE/i.test(text) && /\bDECODE\b/i.test(text)) {
+    return PERSISTENT.test(text) ? "persistent" : "unclassified";
+  }
+
   const attempts = attemptCauses(text);
   if (attempts) {
     const prefix = byPatterns(attempts.prefix);
@@ -371,6 +376,7 @@ export async function runDailyWithRetries(
 
   const firstStart = opts.runStart ?? now();
   const pendingCounterCheckDays = opts.pendingCounterCheckDays ?? new Map<string, number[]>();
+  const pendingRescanCaptureEnds = opts.pendingRescanCaptureEnds ?? new Map<number, number>();
   const loopStartMs = now().getTime();
   const waited: number[] = [];
   let longestAttemptMs = 0;
@@ -391,7 +397,8 @@ export async function runDailyWithRetries(
     let result: PipelineResult;
     try {
       result = await run({
-        ...opts, runStart: firstStart, attempt, deferEndOfRun: true, pendingCounterCheckDays,
+        ...opts, runStart: firstStart, attempt, deferEndOfRun: true,
+        pendingCounterCheckDays, pendingRescanCaptureEnds,
       });
     } catch (e: any) {
       // The run threw before it could return a summary (the warehouse could not be reached, a code

@@ -676,8 +676,10 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
           if (w === null) throw new Error("L0_9: rows to write but no window could be derived");
           written = widen(written, w);
           recordSavedDays(RAW_LOGS_TABLE, network.chainId, network.name, logs);
-          const r = await stageAndMerge(RAW_LOGS_TABLE, logs, RAW_LOGS_SCHEMA, RUN_ID, w);
-          noteSuspects(RAW_LOGS_TABLE, (o) => o.logs, batch, r.reorgKeys);
+          const r = await stageAndMerge(
+            RAW_LOGS_TABLE, logs, RAW_LOGS_SCHEMA, RUN_ID, w,
+            (keys) => noteSuspects(RAW_LOGS_TABLE, (o) => o.logs, batch, keys),
+          );
           checkAggregate(RAW_LOGS_TABLE, r);
           for (const [captureId, keys] of logKeys) {
             const c = countsFor(captureId);
@@ -709,8 +711,10 @@ export function makeChainWriter(network: NetworkConfig, opts: { keepInsertedLogK
           if (w === null) throw new Error("L0_9: transactions to write but no window could be derived");
           written = widen(written, w);
           recordSavedDays(TRANSACTIONS_TABLE, network.chainId, network.name, txs);
-          const r = await stageAndMerge(TRANSACTIONS_TABLE, txs, TRANSACTIONS_SCHEMA, RUN_ID, w);
-          noteSuspects(TRANSACTIONS_TABLE, (o) => o.txs, batch, r.reorgKeys);
+          const r = await stageAndMerge(
+            TRANSACTIONS_TABLE, txs, TRANSACTIONS_SCHEMA, RUN_ID, w,
+            (keys) => noteSuspects(TRANSACTIONS_TABLE, (o) => o.txs, batch, keys),
+          );
           checkAggregate(TRANSACTIONS_TABLE, r);
           for (const [captureId, keys] of txKeys) {
             const c = countsFor(captureId);
@@ -940,6 +944,14 @@ function makeSink(p: PreparedCapture) {
       if (evidenceGrades.length > 0) {
         notes.push(`EVIDENCE_GRADES: ${[...new Set(evidenceGrades)].sort().join(",")}`);
       }
+      const cause = notes.filter((n) => !n.startsWith("ROLLBACK_GUARD:")).join(" | ");
+      const readFailure = status === "complete" ? null : new IncompleteFetchError(
+        `${label} ${fromBlock}..${toBlock} is ${status}: ${fetch.skipped.length} skipped chunk(s), ` +
+        `${unconfirmed.length} unconfirmed empty range(s), ${rollbackHeld.length} rollback ` +
+        `guard(s) holding blocks at or below the start. The coverage row records the gap, so the ` +
+        `next run resumes at the edge of the last clean capture rather than above it. ` +
+        `Cause: ${cause === "" ? "none recorded" : cause}`
+      );
 
       const row = baseCoverage(target, captureId, fromBlock, toBlock, startedAt);
       row.status = status;
@@ -1005,10 +1017,17 @@ function makeSink(p: PreparedCapture) {
         );
       }
       txRow.errorMessage = txNotes.join(" | ").slice(0, 4000);
-      await writeCoverage(txRow);
-      await writeCoverage(row);
+      try {
+        await writeCoverage(txRow);
+        await writeCoverage(row);
+      } catch (e: any) {
+        if (readFailure && e !== null && typeof e === "object") {
+          Object.assign(e, { captureReadFailure: readFailure });
+        }
+        throw e;
+      }
 
-      if (status !== "complete") {
+      if (readFailure) {
         // THE CAUSE IS IN THE TEXT. The reader's own error ("HS_TIMEOUT after 120000ms", "every
         // endpoint failed") used to stay on the coverage row only, so the unit said that chunks were
         // skipped and not why, and a retry could not tell a node that timed out from a defect. It is
@@ -1026,14 +1045,7 @@ function makeSink(p: PreparedCapture) {
         // stopped for an unknown reason with a guard held would have read as temporary on the guard's
         // sentence alone. The count of guards is in the sentence above, and the note is on the coverage
         // row. A capture whose status really is rollback_eligible is temporary by that status.
-        const cause = notes.filter((n) => !n.startsWith("ROLLBACK_GUARD:")).join(" | ");
-        throw new IncompleteFetchError(
-          `${label} ${fromBlock}..${toBlock} is ${status}: ${fetch.skipped.length} skipped chunk(s), ` +
-          `${unconfirmed.length} unconfirmed empty range(s), ${rollbackHeld.length} rollback ` +
-          `guard(s) holding blocks at or below the start. The coverage row records the gap, so the ` +
-          `next run resumes at the edge of the last clean capture rather than above it. ` +
-          `Cause: ${cause === "" ? "none recorded" : cause}`
-        );
+        throw readFailure;
       }
 
       if (txStatus !== "complete") {
@@ -1178,11 +1190,29 @@ async function captureBatch(
     if (!chunkRanges.some(([x, y]) => x === a && y === b)) chunkRanges.push([a, b]);
   }
 
-  const failedUnit = (s: CaptureSink, e: any): UnitOutcome[] => [unit(
-    e instanceof IncompleteFetchError ? "incomplete" : "failed",
-    RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
-    { chainId: network.chainId, address: s.member.address, ...stepAndSourceOf(network, e) },
-  )];
+  const failedUnit = (s: CaptureSink, e: any): UnitOutcome[] => {
+    const failure = unit(
+      e instanceof IncompleteFetchError ? "incomplete" : "failed",
+      RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
+      {
+        chainId: network.chainId, address: s.member.address,
+        fromBlock: s.member.fromBlock, toBlock: s.member.toBlock,
+        ...stepAndSourceOf(network, e),
+      },
+    );
+    const outcomes = [failure];
+    if (e?.captureReadFailure instanceof IncompleteFetchError) {
+      outcomes.push(unit(
+        "incomplete", RAW_LOGS_TABLE, `${s.label}: ${e.captureReadFailure.message}`,
+        {
+          chainId: network.chainId, address: s.member.address,
+          fromBlock: s.member.fromBlock, toBlock: s.member.toBlock,
+          step: "read", source: fetch.sourceId,
+        },
+      ));
+    }
+    return outcomes;
+  };
 
   // EACH SINK IN TURN: its verdict, then its coverage rows straight away. A verdict can run a
   // confirmation of its empty chunks, which is a network probe and can take long, and the rows of
@@ -1388,7 +1418,11 @@ async function captureChain(
       outcomes.push(unit(
         e instanceof IncompleteFetchError ? "incomplete" : "failed",
         RAW_LOGS_TABLE, `${s.label}: ${e.message}`,
-        { chainId: network.chainId, address: s.member.address, ...stepAndSourceOf(network, e) },
+        {
+          chainId: network.chainId, address: s.member.address,
+          fromBlock: s.member.fromBlock, toBlock: s.member.toBlock,
+          ...stepAndSourceOf(network, e),
+        },
       ));
     }
   }
@@ -1603,10 +1637,19 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
         network.readers.rescanSource !== null
       ) {
         const plan = rescanPlanFor(captured);
-        if ("skip" in plan) {
-          log.warn(`Re-scan of the previous day skipped on ${network.name}: ${plan.skip}`);
+        const captureFailed = captured.some((outcome) =>
+          outcome.kind === "failed" || outcome.kind === "incomplete" || outcome.kind === "refused_budget");
+        const pendingCaptureEnd = opts.pendingRescanCaptureEnds?.get(network.chainId);
+        const captureEnd = pendingCaptureEnd ?? ("captureEnd" in plan ? plan.captureEnd : undefined);
+        if ((captureFailed && pendingCaptureEnd === undefined) || captureEnd === undefined) {
+          const reason = "skip" in plan ? plan.skip : "the chain's capture left an unfinished unit";
+          log.warn(`Re-scan of the previous day skipped on ${network.name}: ${reason}`);
         } else {
-          const rescan = await rescanPreviousDay(network, targets, plan.captureEnd, runStart, opts.attempt ?? 1);
+          opts.pendingRescanCaptureEnds?.set(network.chainId, captureEnd);
+          const rescan = await rescanPreviousDay(network, targets, captureEnd, runStart, opts.attempt ?? 1);
+          const failed = rescan.units.some((outcome) =>
+            outcome.kind === "failed" || outcome.kind === "incomplete" || outcome.kind === "refused_budget");
+          if (!failed) opts.pendingRescanCaptureEnds?.delete(network.chainId);
           for (const outcome of rescan.units) summary.add(outcome);
           // Its RawLogs rows count in the run's total the way a capture unit's do (inserted plus
           // skipped), without a unit of its own: a re-scan that ran is not a capture.
