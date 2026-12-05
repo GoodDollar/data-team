@@ -50,7 +50,7 @@ export interface SimulatedTable {
 export interface SimulatedStatement {
   kind:
     | "count_matched" | "select_present_keys" | "select_reorg_keys" | "select_stored_keys"
-    | "merge" | "drop" | "select_max_ts"
+    | "merge" | "drop" | "select_max_ts" | "protocol_day_totals"
     | "create_table" | "insert" | "select_coverage" | "duplicate_report" | "update_assurance"
     | "other";
   sql: string;
@@ -283,6 +283,13 @@ export class BigQuerySimulator implements BigQueryClientLike {
       return [[this.duplicateReport(sql, request.params ?? {})]];
     }
 
+    // `warehouseDailyTotals`: per protocol day, the stored rows, the distinct keys and the summed
+    // amount of one contract's one event, for the contract counter check.
+    if (/WITH scoped AS/i.test(sql) && /AS protocol_day/i.test(sql)) {
+      this.statements.push({ kind: "protocol_day_totals", sql, params: request.params });
+      return [this.protocolDayTotals(sql, (request.params ?? {}) as Record<string, any>)];
+    }
+
     if (/MAX\(block_timestamp\)\s+AS\s+max_ts/i.test(sql)) {
       this.statements.push({ kind: "select_max_ts", sql });
       return [[{ max_ts: null }]];
@@ -462,6 +469,58 @@ export class BigQuerySimulator implements BigQueryClientLike {
       min_dup_ts: stamps.length > 0 ? stamps.slice().sort()[0] : null,
       max_dup_ts: stamps.length > 0 ? stamps.slice().sort()[stamps.length - 1] : null,
     };
+  }
+
+  /**
+   * `warehouseDailyTotals`'s statement. The table, the window and the three row filters are read
+   * from the statement and its parameters. A read of the base table with no literal window is
+   * refused, as `require_partition_filter` refuses it; only the all-history view may omit one.
+   * The amount is word 0 of `log_data`, and a value that is not a plain uint256 in the low 128
+   * bits counts as unreadable, as the statement's CASE does.
+   */
+  private protocolDayTotals(sql: string, p: Record<string, any>): Record<string, any>[] {
+    const ref = /WITH scoped AS \(\s*SELECT[\s\S]*?FROM\s+(\S+)/i.exec(sql)?.[1];
+    if (!ref) throw new Error(`SIM_NO_TABLE_REF in protocol day totals:\n${sql}`);
+    const table = BigQuerySimulator.shortName(ref);
+    const w = BigQuerySimulator.window(sql);
+    if (!table.endsWith("AllHistory") && !w) {
+      throw new Error(`SIM_PARTITION_FILTER_REQUIRED: ${table} was read with no literal block_timestamp window:\n${sql}`);
+    }
+    const periodStart = Number(p.periodStart);
+    const dayOf = (r: Record<string, any>) =>
+      Math.floor((Math.floor(Date.parse(String(r.block_timestamp).replace(" ", "T").replace(/Z?$/, "Z")) / 1000) - periodStart) / 86_400);
+
+    const scoped = this.rowsOf(BigQuerySimulator.baseName(ref)).filter((r) =>
+      Number(r.chain_id) === Number(p.chainId) &&
+      String(r.contract_address).toLowerCase() === String(p.address).toLowerCase() &&
+      String(r.topic0).toLowerCase() === String(p.topic0).toLowerCase() &&
+      this.inWindow(r, table.endsWith("AllHistory") ? null : w));
+
+    const stored = new Map<number, number>();
+    const first = new Map<string, Record<string, any>>();
+    for (const r of [...scoped].sort((a, b) => String(a.block_timestamp).localeCompare(String(b.block_timestamp)))) {
+      stored.set(dayOf(r), (stored.get(dayOf(r)) ?? 0) + 1);
+      const k = `${r.chain_id}|${r.tx_hash}|${r.log_index}`;
+      if (!first.has(k)) first.set(k, r);
+    }
+
+    const byDay = new Map<number, { distinct: number; unreadable: number; amount: bigint }>();
+    for (const r of first.values()) {
+      const d = dayOf(r);
+      if (d < Number(p.firstDay) || d > Number(p.lastDay)) continue;
+      const cur = byDay.get(d) ?? { distinct: 0, unreadable: 0, amount: 0n };
+      const data = String(r.log_data ?? "");
+      const readable = data.length >= 2 + 64 && /^0{32}/.test(data.slice(2, 66));
+      byDay.set(d, {
+        distinct: cur.distinct + 1,
+        unreadable: cur.unreadable + (readable ? 0 : 1),
+        amount: cur.amount + (readable ? BigInt("0x" + data.slice(2, 66)) : 0n),
+      });
+    }
+    return [...byDay.entries()].sort(([a], [b]) => a - b).map(([d, v]) => ({
+      protocol_day: d, stored_rows: stored.get(d) ?? 0, distinct_rows: v.distinct,
+      unreadable_rows: v.unreadable, amount_raw: v.amount.toString(),
+    }));
   }
 
   /**

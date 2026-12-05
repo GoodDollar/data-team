@@ -178,6 +178,18 @@ export function windowForSpan(from: Date, to: Date, paddingMonths = DEFAULT_PADD
 }
 
 /**
+ * The window covering exactly `[fromSec, toSecExclusive)`, in Unix seconds, with no padding.
+ *
+ * For a READ that names its own span, such as the days a contract counter check compares: nothing
+ * is written, so there is no moved row to catch at an edge and padding would only read more.
+ */
+export function windowForSeconds(fromSec: number, toSecExclusive: number): MergeWindow {
+  const from = sqlTs(new Date(fromSec * 1000));
+  const to = sqlTs(new Date(toSecExclusive * 1000));
+  return { fromTs: from, toTs: to, sourceMinTs: from, sourceMaxTs: to };
+}
+
+/**
  * The window rendered as the two lines that go into an ON clause, aliased to the target.
  *
  * Returned as SQL text rather than as a parameter because a required partition filter has to be
