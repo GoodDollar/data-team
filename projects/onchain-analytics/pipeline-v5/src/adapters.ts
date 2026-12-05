@@ -130,6 +130,28 @@ export function nowIso(): string {
   return clock.now().toISOString();
 }
 
+// --------------------------------------------------------------------------- Sleeper
+
+/**
+ * How the run waits between attempts. A retry waits 15 and then 45 minutes, which no test can do for
+ * real, so the wait goes through here and a test replaces it with one that records the length and
+ * moves its fake clock by it. Only the run-level wait uses this; the short pauses inside a read keep
+ * their own timers.
+ */
+export type Sleeper = (ms: number) => Promise<void>;
+
+const REAL_SLEEPER: Sleeper = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let sleeper: Sleeper = REAL_SLEEPER;
+
+export function setSleeper(replacement: Sleeper | null): void {
+  sleeper = replacement ?? REAL_SLEEPER;
+}
+
+export function sleepFor(ms: number): Promise<void> {
+  return sleeper(ms);
+}
+
 // --------------------------------------------------------------------------- Write lock
 
 /**
@@ -273,6 +295,7 @@ export function resetAdapters(): void {
   bigQueryClient = null;
   setRpcTransport(null);
   setClock(null);
+  setSleeper(null);
   setWriteLock(null);
   setNotifier(null);
   setReaderOverride(null);
