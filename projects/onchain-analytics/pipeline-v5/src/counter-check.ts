@@ -232,7 +232,10 @@ export async function checkCountersAfterDaily(
     try {
       report = await runVerify({ mode: "verify", chains: [network.name], days }, (o) => o === oracle);
     } catch (e: any) {
-      const detail = `COUNTER_CHECK_FAILED: ${String(e?.message ?? e)}`;
+      const cause = String(e?.message ?? e);
+      const detail = cause.startsWith("COUNTER_CHECK_UNREADABLE:")
+        ? cause
+        : `COUNTER_CHECK_FAILED: ${cause}`;
       log.error(detail, { chain: network.name, days });
       units.push(unit("failed", RAW_LOGS_TABLE, detail, {
         chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId),

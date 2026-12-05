@@ -126,6 +126,8 @@ interface Scenario {
   failing?: string[];
   /** Urls whose log requests fail while other urls keep answering. */
   failingLogsUrls?: string[];
+  /** The RPC transaction response reports a block different from its log. */
+  rpcTransactionBlock?: number;
   /** One url that lags: it reports this head, has no block above it and no finalized block. */
   staleUrl?: { url: string; head: number };
   /** Every url lags: each reports this head and has no block above it (the finalized tag still answers). */
@@ -184,8 +186,9 @@ function arrange(s: Scenario = {}) {
       eth_getTransactionByHash: (params: unknown[]) => {
         guard("eth_getTransactionByHash");
         const l = rpcLogs.find((x) => hash32(x.tx) === params[0])!;
+        const block = s.rpcTransactionBlock ?? l.block;
         return {
-          hash: hash32(l.tx), blockNumber: hex(l.block), blockHash: hash32(`b${l.block}`),
+          hash: hash32(l.tx), blockNumber: hex(block), blockHash: hash32(`b${block}`),
           transactionIndex: "0x0", from: "0x0000000000000000000000000000000000000001", to: l.address,
           value: "0x0", nonce: "0x0", gas: "0x5208", input: "0x", type: "0x2",
         };
@@ -315,6 +318,21 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(alert).toContain("hypersync:celo.hypersync.xyz");
     expect(result.failed, "found-missing is not a failure").toBe(0);
     expect(captureExitCodeFor(result.summary), "exit 0").toBe(0);
+  });
+
+  it("1b. refuses to save a re-scanned log without a transaction row at the same block", async () => {
+    arrange({ rpcTransactionBlock: L2.block + 1 });
+
+    const result = await runPipeline(DAILY);
+
+    expect(result.failed).toBe(1);
+    const failed = result.summary.units.filter((u) => u.kind === "failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].detail).toContain("MISSING_TRANSACTIONS");
+    expect(sim.rowsOf(RAW_LOGS_TABLE).map((r) => r.tx_hash)).toEqual([hash32(L1.tx)]);
+    expect(rescanCoverage(RAW_LOGS_TABLE).map((r) => r.status)).toEqual(["incomplete"]);
+    expect(rescanCoverage(TRANSACTIONS_TABLE).map((r) => r.status)).toEqual(["incomplete"]);
+    expect(rescanAlerts()).toHaveLength(0);
   });
 
   it("2. hydrates only the missing logs", async () => {
@@ -531,6 +549,7 @@ describe("a daily run re-reads the previous UTC day from the second source", () 
     expect(rescanCoverage(RAW_LOGS_TABLE).map((r) => r.status), "the RawLogs row stands alone").toEqual(["complete"]);
     expect(rescanCoverage(TRANSACTIONS_TABLE).map((r) => r.status), "the Transactions grain is recorded")
       .toEqual(["incomplete"]);
+    expect(rescanAlerts(), "the finding is reported before coverage writes").toHaveLength(1);
   });
 
   it("5e. a failed first coverage write records both grains incomplete", async () => {
