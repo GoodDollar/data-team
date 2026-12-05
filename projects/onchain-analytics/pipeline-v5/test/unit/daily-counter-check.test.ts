@@ -684,21 +684,25 @@ describe("CONTROLS: when the counter check must not run", () => {
   it("7e. a chain with other oracles is checked against its daily counter alone", async () => {
     // XDC has two oracles: its UBIScheme's daily counter and the invite contract's lifetime stats,
     // which read all history. The daily check must ask the first and never the second.
-    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const { checkCountersAfterDaily, counterCheckDays } = await import("../../src/counter-check.js");
     const xdcUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.XDC.chainId && o.kind === "ubi_daily")!;
     const invites = ORACLES.find((o) => o.network.chainId === NETWORKS.XDC.chainId && o.kind === "invites_stats")!;
     expect(invites, "the fixture needs XDC's second oracle").toBeDefined();
-    const { recorder } = arrange();
+    const expectedDays = counterCheckDays(xdcUbi, new Date(RUN_AT), tsOf(HEAD - 100));
+    const currentDay = dayOf(Date.parse(RUN_AT) / 1000, xdcUbi.periodStart);
+    const { recorder } = arrange({ periodStart: xdcUbi.periodStart, currentDay });
     const summary = new RunSummary();
     summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
       chainId: NETWORKS.XDC.chainId, address: xdcUbi.address, fromBlock: FIRST, toBlock: HEAD - 100,
     }));
 
-    await checkCountersAfterDaily([NETWORKS.XDC], summary, new Date(RUN_AT));
+    const units = await checkCountersAfterDaily([NETWORKS.XDC], summary, new Date(RUN_AT));
 
     const contractsAsked = new Set(recorder.of("eth_call").map((c) => String((c.params[0] as { to: string }).to).toLowerCase()));
     expect(contractsAsked.has(xdcUbi.address), "the daily counter is read").toBe(true);
     expect(contractsAsked.has(invites.address), "the invite stats are not").toBe(false);
+    expect(units, "the XDC daily counters are compared successfully").toEqual([]);
+    expect(claimerDaysAsked(recorder)).toEqual(expectedDays);
     expect(sim.statements.some((st) => st.sql.includes("RawLogsAllHistory")), "no all-history read").toBe(false);
   });
 
