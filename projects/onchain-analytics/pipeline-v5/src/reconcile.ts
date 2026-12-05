@@ -107,7 +107,8 @@ async function warehouseDaySpan(
  */
 export async function reconcileDaily(
   oracle: OracleConfig,
-  days?: number[]
+  days?: number[],
+  requireConfiguredPeriodStart = false
 ): Promise<ReconcileResult | null> {
   if (oracle.kind !== "ubi_daily") return null;
   const network = oracle.network;
@@ -124,6 +125,12 @@ export async function reconcileDaily(
   const ps = await readPeriodStart(network, oracle.address, block);
   if (!ps.ok || ps.value === null) {
     throw new Error(`Cannot read periodStart() on ${oracle.address}: ${ps.errors.join("; ")}`);
+  }
+  if (ps.value !== oracle.periodStart && requireConfiguredPeriodStart) {
+    throw new Error(
+      `COUNTER_CHECK_UNREADABLE: periodStart() on ${oracle.address} at pinned block ${block} is ${ps.value}, ` +
+      `but config says ${oracle.periodStart}`
+    );
   }
   if (ps.value !== oracle.periodStart) {
     log.warn(`periodStart() is ${ps.value}, config says ${oracle.periodStart}. Using the contract.`);
@@ -540,7 +547,8 @@ function finish(report: VerificationReport): VerificationReport {
  */
 export async function runVerify(
   opts: PipelineOpts,
-  only: (oracle: OracleConfig) => boolean = () => true
+  only: (oracle: OracleConfig) => boolean = () => true,
+  requireConfiguredPeriodStart = false
 ): Promise<VerificationReport> {
   const report = emptyReport();
   const selected = releaseScopedNetworks(selectedNetworks(opts.chains));
@@ -574,7 +582,7 @@ export async function runVerify(
     // completed XDC comparison on the way out. An oracle that could not be read is recorded as
     // unreadable, which is a finding rather than a pass, and the loop continues.
     try {
-      await checkOracle(oracle, opts, report);
+      await checkOracle(oracle, opts, report, requireConfiguredPeriodStart);
     } catch (e: any) {
       log.error(`${label}: could not be read: ${e.message}`);
       report.checks.push({
@@ -589,11 +597,16 @@ export async function runVerify(
 }
 
 /** One oracle's contribution, appended to the report. Throws only on an unreadable chain. */
-async function checkOracle(oracle: OracleConfig, opts: PipelineOpts, report: VerificationReport): Promise<void> {
+async function checkOracle(
+  oracle: OracleConfig,
+  opts: PipelineOpts,
+  report: VerificationReport,
+  requireConfiguredPeriodStart: boolean
+): Promise<void> {
   const label = `${oracle.address} on ${oracle.network.name}`;
 
   if (oracle.kind === "ubi_daily") {
-    const r = await reconcileDaily(oracle, opts.days);
+    const r = await reconcileDaily(oracle, opts.days, requireConfiguredPeriodStart);
     if (!r) {
       // The warehouse holds no rows for this contract, or the window contains no frozen day.
       // Before the type existed this was a `continue` and the run still ended clean, which is

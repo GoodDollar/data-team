@@ -205,7 +205,7 @@ export async function checkCountersAfterDaily(
 
     let report: VerificationReport;
     try {
-      report = await runVerify({ mode: "verify", chains: [network.name], days }, (o) => o === oracle);
+      report = await runVerify({ mode: "verify", chains: [network.name], days }, (o) => o === oracle, true);
     } catch (e: any) {
       const cause = String(e?.message ?? e);
       const detail = cause.startsWith("COUNTER_CHECK_UNREADABLE:")
