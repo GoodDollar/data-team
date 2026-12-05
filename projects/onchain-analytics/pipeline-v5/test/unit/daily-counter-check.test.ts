@@ -149,6 +149,8 @@ interface Scenario {
   currentDay?: number;
   /** Makes only the currentDay() getter fail; periodStart() and daily counters remain readable. */
   failingCurrentDay?: boolean;
+  /** What the contract answers for periodStart(), to simulate a config-origin mismatch. */
+  periodStart?: number;
 }
 
 /** The fake chain over the wire, the primary reader and the tip. */
@@ -179,7 +181,7 @@ function arrange(s: Scenario = {}) {
       eth_call: (params: unknown[]) => {
         guard("eth_call");
         const data = String((params[0] as { data: string }).data);
-        if (data.startsWith(SEL.periodStart)) return "0x" + word(PERIOD_START);
+        if (data.startsWith(SEL.periodStart)) return "0x" + word(s.periodStart ?? PERIOD_START);
         if (data.startsWith(SEL.currentDay)) {
           if (s.failingCurrentDay) throw new Error("simulated currentDay() outage");
           return "0x" + word(currentDay);
@@ -494,6 +496,19 @@ describe("a daily run ends with the contract counter check", () => {
     expect(second).toEqual([]);
     expect(retryDays, "the later read end must not drop the day that failed").toEqual([D - 3, D - 2, D - 1]);
     expect(pending.has(`${CELO_CHAIN_ID}:${UBI}`), "cleanly compared days are no longer pending").toBe(false);
+  });
+
+  it("5f. a daily counter check refuses mismatched configured and contract period origins", async () => {
+    const { recorder } = arrange({ periodStart: PERIOD_START + 86_400 });
+
+    const result = await runPipeline(DAILY);
+
+    const units = counterUnits(result.summary);
+    expect(units).toHaveLength(1);
+    expect(units[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:"), units[0].detail).toBe(true);
+    expect(units[0].detail).toContain(`periodStart() on ${UBI}`);
+    expect(claimerDaysAsked(recorder), "do not compare day numbers against the wrong origin").toEqual([]);
+    expect(captureExitCodeFor(result.summary)).toBe(1);
   });
 
   it("6a. the verify command with named days does not scan for the newest timestamp", async () => {
