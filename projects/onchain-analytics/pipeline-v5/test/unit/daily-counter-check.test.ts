@@ -141,6 +141,8 @@ interface Scenario {
   ledger?: Map<number, LedgerEntry>;
   /** Methods that fail on every url, by method name. */
   failing?: string[];
+  /** One counter day fails during the first synthetic attempt. */
+  failCounterDay?: number;
   /** Overrides for what the primary source reports about its own read. */
   primaryResult?: (from: number, to: number) => Partial<FetchResult>;
   /** What the contract answers for currentDay(), when a lagging state endpoint is simulated. */
@@ -151,6 +153,7 @@ interface Scenario {
 function arrange(s: Scenario = {}) {
   const ledger = s.ledger ?? new Map<number, LedgerEntry>();
   const failing = new Set(s.failing ?? []);
+  let counterAttempt = 1;
   const guard = (method: string): void => {
     if (failing.has(method)) throw new Error(`simulated ${method} outage`);
   };
@@ -177,6 +180,9 @@ function arrange(s: Scenario = {}) {
         if (data.startsWith(SEL.periodStart)) return "0x" + word(PERIOD_START);
         if (data.startsWith(SEL.currentDay)) return "0x" + word(currentDay);
         const day = Number(BigInt("0x" + data.slice(10)));
+        if (data.startsWith(SEL.getClaimerCount) && counterAttempt === 1 && day === s.failCounterDay) {
+          throw new Error("RPC_TIMEOUT: simulated counter read timeout");
+        }
         const entry = ledger.get(day) ?? { claimers: 0, amountRaw: 0n };
         if (data.startsWith(SEL.getClaimerCount)) return "0x" + word(entry.claimers);
         if (data.startsWith(SEL.getClaimAmount)) return "0x" + word(entry.amountRaw);
@@ -216,7 +222,7 @@ function arrange(s: Scenario = {}) {
     } as FetchResult;
   });
 
-  return { recorder, ledger, currentDay };
+  return { recorder, ledger, currentDay, setCounterAttempt: (attempt: number) => { counterAttempt = attempt; } };
 }
 
 type Recorder = ReturnType<typeof arrange>["recorder"];
@@ -432,6 +438,44 @@ describe("a daily run ends with the contract counter check", () => {
     expect(units[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:"), units[0].detail).toBe(true);
     expect(units[0].detail).toContain(`day ${D - 1}`);
     expect(captureExitCodeFor(result.summary)).toBe(1);
+  });
+
+  it("5e. a retry checks earlier selected days after the read end crosses protocol noon", async () => {
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger, setCounterAttempt } = arrange({ failCounterDay: D - 3 });
+    for (const day of [D - 3, D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+    const pending = new Map<string, number[]>();
+    const summaryAt = (toBlock: number) => {
+      const summary = new RunSummary();
+      summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+        chainId: CELO_CHAIN_ID, address: UBI, fromBlock: FIRST, toBlock,
+      }));
+      return summary;
+    };
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const runStartedAt = new Date(RUN_AT);
+
+    const first = await checkCountersAfterDaily(
+      [NETWORKS.CELO], summaryAt(FIRST + 43_199), runStartedAt, pending,
+    );
+    expect(first).toHaveLength(1);
+    expect(first[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:"), first[0].detail).toBe(true);
+    expect(claimerDaysAsked(recorder)).toEqual([D - 3, D - 2]);
+    expect(pending.get(`${CELO_CHAIN_ID}:${UBI}`)).toEqual([D - 3, D - 2]);
+
+    const callsBeforeRetry = recorder.of("eth_call").length;
+    setCounterAttempt(2);
+    const second = await checkCountersAfterDaily(
+      [NETWORKS.CELO], summaryAt(FIRST + 43_201), runStartedAt, pending,
+    );
+    const retryDays = [...new Set(recorder.of("eth_call").slice(callsBeforeRetry)
+      .map((c) => String((c.params[0] as { data: string }).data))
+      .filter((data) => data.startsWith(SEL.getClaimerCount))
+      .map((data) => Number(BigInt("0x" + data.slice(10)))))].sort((a, b) => a - b);
+
+    expect(second).toEqual([]);
+    expect(retryDays, "the later read end must not drop the day that failed").toEqual([D - 3, D - 2, D - 1]);
+    expect(pending.has(`${CELO_CHAIN_ID}:${UBI}`), "cleanly compared days are no longer pending").toBe(false);
   });
 
   it("6a. the verify command with named days does not scan for the newest timestamp", async () => {

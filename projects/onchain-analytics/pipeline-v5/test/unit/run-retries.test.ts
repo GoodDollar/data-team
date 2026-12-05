@@ -833,6 +833,29 @@ describe("every attempt gets the first attempt's start", () => {
     expect(DAILY_OPTS.runStart).toBeUndefined();
   });
 
+  it("shares pending counter-check days across attempts", async () => {
+    useFakeTime();
+    const { runDailyWithRetries } = await retry();
+    const seen: PipelineOpts[] = [];
+    const key = `${CELO_CHAIN_ID}:${UBI}`;
+    const run = async (opts: PipelineOpts): Promise<PipelineResult> => {
+      seen.push(opts);
+      if (opts.attempt === 1) opts.pendingCounterCheckDays?.set(key, [1194, 1195]);
+      if (opts.attempt === 2) {
+        expect(opts.pendingCounterCheckDays?.get(key)).toEqual([1194, 1195]);
+      }
+      return resultOf(opts.attempt === 1
+        ? [problem("COUNTER_CHECK_UNREADABLE: a temporary counter read failure", { step: "counter_check", address: UBI })]
+        : []);
+    };
+
+    await runDailyWithRetries(DAILY_OPTS, run, async () => {});
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0].pendingCounterCheckDays).toBeInstanceOf(Map);
+    expect(seen[0].pendingCounterCheckDays).toBe(seen[1].pendingCounterCheckDays);
+  });
+
   /** A fake chain for a whole daily run: block n has the timestamp of the first block of 2026-06-08 plus n minus FIRST_BLOCK seconds. */
   const FIRST_BLOCK = 40_000_000;
   const DAY_8_START = Date.parse("2026-06-08T00:00:00Z") / 1000;
@@ -2042,6 +2065,22 @@ describe("11. an endpoint's own answer decides, and the worst answer wins", () =
       `chunk 1..2: HYDRATION_FAILED block 5: https://forno.celo.org: RPC_TIMEOUT aborted | https://celo.drpc.org: ${reverted}`,
       `COUNTER_CHECK_UNREADABLE: 1/2 compared units matched; CELO ${UBI}: day 1194: https://forno.celo.org: ${reverted}`,
     ]) expect(classifyFailure(text), text).toBe("unclassified");
+  });
+
+  it("classifies the reader's null wording and endpoint causes separated by pipes or semicolons", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("RESCAN_FAILED: forno.celo.org: null result, recorded as a negative requiring confirmation"))
+      .toBe("temporary");
+    for (const text of [
+      "COUNTER_CHECK_UNREADABLE: timeout summary; forno.celo.org: RPC_TIMEOUT aborted; celo.drpc.org: unknown response",
+      "chunk 1..2: every endpoint failed | https://forno.celo.org: timeout | https://celo.drpc.org: unrecognized gateway body",
+    ]) expect(classifyFailure(text), text).toBe("unclassified");
+  });
+
+  it("classifies every HyperSync attempt and keeps the worst category", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("chunk 1..2: attempt 1: timeout | attempt 2: unknown error")).toBe("unclassified");
+    expect(classifyFailure("chunk 1..2: attempt 1: timeout | attempt 2: HTTP_503 down")).toBe("temporary");
   });
 
   it("a refused key on one url stops the run, and a counter check that names one is persistent", async () => {

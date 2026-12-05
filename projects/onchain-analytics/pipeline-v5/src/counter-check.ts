@@ -166,7 +166,8 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
 export async function checkCountersAfterDaily(
   networks: NetworkConfig[],
   summary: RunSummary,
-  runStartedAt: Date
+  runStartedAt: Date,
+  pendingCounterCheckDays?: Map<string, number[]>
 ): Promise<UnitOutcome[]> {
   const units: UnitOutcome[] = [];
 
@@ -215,7 +216,10 @@ export async function checkCountersAfterDaily(
       }));
       continue;
     }
-    const days = counterCheckDays(oracle, runStartedAt, readEndSeconds);
+    const selectedDays = counterCheckDays(oracle, runStartedAt, readEndSeconds);
+    const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
+    const days = [...new Set([...(pendingCounterCheckDays?.get(pendingKey) ?? []), ...selectedDays])].sort((a, b) => a - b);
+    pendingCounterCheckDays?.set(pendingKey, days);
     if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
       log.warn(
         `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
@@ -250,6 +254,10 @@ export async function checkCountersAfterDaily(
           `(a state endpoint behind the chain). ${report.summary}`,
           { chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId) }));
       }
+    }
+    if (pendingCounterCheckDays) {
+      if (owed.length === 0) pendingCounterCheckDays.delete(pendingKey);
+      else pendingCounterCheckDays.set(pendingKey, days);
     }
     units.push(...owed);
     if (owed.length === 0) {

@@ -207,17 +207,19 @@ Only `daily` retries, and it retries the whole run. A failed attempt is sorted b
 
 | Category | Examples | What happens |
 | - | - | - |
-| temporary | `Finalized block unavailable`, `Chain tip unavailable`, `COUNTER_CHECK_UNREADABLE`, the re-scan's "highest head the rpc urls report ... below this run's capture end", HTTP 429 and 5xx, timeouts, `UNCORROBORATED`, HyperSync's own client errors (`http response status code 429` or `5xx`, `error sending request`, `execute http req`), `BAD_JSON` and `HS_BAD_JSON` (an answer that was not JSON), and a node that lags (`header not found`, `missing trie node`, `unknown block`, a block or transaction that `returned null`) | The run waits and starts again |
+| temporary | `Finalized block unavailable`, `Chain tip unavailable`, `COUNTER_CHECK_UNREADABLE`, the re-scan's "highest head the rpc urls report ... below this run's capture end", HTTP 429 and 5xx, timeouts, `UNCORROBORATED`, HyperSync's own client errors (`http response status code 429` or `5xx`, `error sending request`, `execute http req`), `BAD_JSON` and `HS_BAD_JSON` (an answer that was not JSON), and a node that lags (`header not found`, `missing trie node`, `unknown block`, a block or transaction that `returned null`, or `null result, recorded as a negative requiring confirmation`) | The run waits and starts again |
 | persistent | `COUNTER_CHECK_MISMATCH`, `COUNTER_CHECK_FAILED`, `RESCAN_UNSUPPORTED`, `DUPLICATE_KEYS`, a refused budget, an unsupported or out-of-scope chain, `SAVE_FAILED` for a permission or schema reason, HyperSync refusing the API token (`http response status code 401` or `403`) | The run stops at once |
 | unclassified | Any text neither list matches (for example an `RPC_ERROR` that names none of the lag texts above, such as `execution reverted`) | The run stops at once, so a new kind of failure is seen by a person instead of being retried |
 
 `RESCAN_FAILED`, `SAVE_FAILED`, `COVERAGE_READ_FAILED`, and the readers' `every endpoint failed` and
 `HYDRATION_FAILED`, only wrap another error, so they take the category of the text inside them. Where
-a text lists what each url answered (`https://host: <answer>`, joined with ` | `), each answer is
-sorted on its own and the worst wins, so a timeout from one url cannot hide an unknown answer from
+a text lists endpoint answers as URLs or bare hosts, joined with ` | ` or `; `, each answer is sorted
+on its own and the worst wins, so a timeout from one endpoint cannot hide an unknown answer from
 another; the counter check's `COUNTER_CHECK_UNREADABLE` names each unreadable day's own error the same
-way, so a refused key there is persistent. A temporary problem beside a persistent or unclassified one
-is not retried. Four texts are decided by more than their own words:
+way, so a refused key there is persistent. HyperSync's `attempt N: ...` messages are also sorted per
+attempt, and an unknown or persistent attempt cause wins over a temporary one. Wrapper summaries do
+not override those endpoint or attempt causes. A temporary problem beside a persistent or
+unclassified one is not retried. Four texts are decided by more than their own words:
 
 - A `Finalized block unavailable` or `Chain tip unavailable` refusal is always temporary, even when
   one of the urls named inside it answered `HTTP_401` or `HTTP_403`: the other urls may answer on
@@ -246,8 +248,10 @@ the last attempt itself has no time limit, so one that runs longer than the time
 the job's 350-minute limit, and then there is no final `PipelineRuns` row and no Slack alert for it
 (the earlier attempts are already recorded). Every attempt reads from the coverage frontier again, so
 an attempt writes only what the earlier ones did not, and every attempt uses the first attempt's start
-time, so a retry that crosses midnight UTC still re-scans and checks the same days (`runStart` in the
-pipeline options). The schema check that `daily` used to make before the loop is now made at the start
+time, so a retry that crosses midnight UTC still re-scans the same previous day and carries forward
+counter-check days left unreadable by earlier attempts, even when its finalized read crosses protocol noon
+(`runStart` and `pendingCounterCheckDays` in the pipeline options). The schema check that `daily` used
+to make before the loop is now made at the start
 of each attempt only, so a warehouse error there is retried like any other temporary problem.
 A duplicate check that could not run is run again by the next attempt over the same days, even when
 that attempt saves nothing on them, so a check that never ran cannot end in a clean run. An incomplete

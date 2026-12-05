@@ -96,9 +96,11 @@ const TEMPORARY = new RegExp([
   "HTTP_5\\d\\d", "backend error", "internal error", "unavailable", "RPC_FETCH",
   "SHORT_COLLECTION", "HS_NO_RESULT", "HS_SPAWN", "Chain tip unavailable",
   "Finalized block unavailable", "INSUFFICIENT_AGREEMENT", "ENDPOINT_DISAGREEMENT",
-  "returned null", "RANGE_DEADLINE", "COUNTER_CHECK_UNREADABLE", "UNCORROBORATED",
+  "returned null", "null result, recorded as a negative requiring confirmation",
+  "RANGE_DEADLINE", "COUNTER_CHECK_UNREADABLE", "UNCORROBORATED",
   "unconfirmed_empty", "rollback_eligible", "REFUTED", "WRITE_LOCK_REFUSED",
   "highest head the rpc urls report",
+  "finalized block \\d+ is \\d+ blocks behind head",
   "http response status code (?:429|5\\d\\d)", "error sending request", "execute http req",
   "BAD_JSON", "header not found", "missing trie node", "unknown block",
 ].join("|"), "i");
@@ -111,13 +113,11 @@ const TEMPORARY = new RegExp([
 const TIP_OR_FINALIZED_REFUSAL = /^(?:[^:]*:\s*)?[^:]*?\b(?:Finalized block|Chain tip) unavailable for\b/i;
 
 /**
- * One url's answer inside a longer text: `https://host: <answer>` up to the next ` | `. The readers
- * and the counter check join what each url said this way (`every endpoint failed | url: e | url: e`,
- * HYDRATION_FAILED, a counter day that could not be read). The url has to open its piece (after the
- * start, `| ` or `: `): a url quoted inside an error, as in HyperSync's "error sending request for url
- * (https://...): connection closed", is part of that error and not an answer.
+ * An RPC endpoint's cause inside a longer error. Producers use either URLs or bare hosts, with
+ * endpoint entries separated by `|` or `;`. A URL quoted inside a transport error is not an answer.
  */
-const URL_ANSWER = /(?<=^|\| |: )https?:\/\/[^\s|()]+?: ([^|]*)/g;
+const ENDPOINT_ANSWER = /(?:^|[|;]\s*|:\s*)(https?:\/\/[^\s|;()]+|(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?):\s*([^|;]*)/g;
+const ATTEMPT_START = /\battempt\s+\d+\s*:\s*/gi;
 const SEVERITY: Record<FailureCategory, number> = { temporary: 0, unclassified: 1, persistent: 2 };
 const worse = (a: FailureCategory | null, b: FailureCategory): FailureCategory =>
   a === null || SEVERITY[b] > SEVERITY[a] ? b : a;
@@ -129,19 +129,53 @@ function byPatterns(text: string): FailureCategory {
   return "unclassified";
 }
 
+function endpointAnswers(text: string): string[] {
+  return [...text.matchAll(new RegExp(ENDPOINT_ANSWER.source, "g"))]
+    .map((m) => m[2]);
+}
+
+function attemptCauses(text: string): { prefix: string; causes: string[] } | null {
+  const starts = [...text.matchAll(ATTEMPT_START)];
+  if (starts.length < 2) return null;
+  const first = starts[0].index ?? 0;
+  const prefix = text.slice(0, first);
+  const causes = starts.map((match, i) => {
+    const start = (match.index ?? 0) + match[0].length;
+    const end = starts[i + 1]?.index ?? text.length;
+    return text.slice(start, end).replace(/\s*\|\s*$/, "").trim();
+  });
+  return { prefix, causes };
+}
+
 /**
- * Sort one text. A tip or finalized-block refusal is temporary. A text that carries url answers is
- * the worst of those answers, each sorted on its own, so a timeout from one url cannot hide an unknown
- * answer from another; the words around the answers count too unless no pattern matches them (they
- * are then only the wrapper). Any other text is sorted by the lists.
+ * Sort each endpoint or HyperSync attempt separately and return the worst cause. Wrapper summaries
+ * cannot make a temporary child hide an unknown or persistent endpoint/attempt cause.
  */
 export function classifyFailure(text: string): FailureCategory {
-  if (TIP_OR_FINALIZED_REFUSAL.test(text)) return "temporary";
-  const answers = [...text.matchAll(URL_ANSWER)].map((m) => m[1]);
+  const attempts = attemptCauses(text);
+  if (attempts) {
+    const prefix = byPatterns(attempts.prefix);
+    if (prefix === "persistent") return prefix;
+    return attempts.causes.reduce<FailureCategory | null>((worst, cause) => worse(worst, classifyFailure(cause)), null)
+      ?? "unclassified";
+  }
+
+  const answers = endpointAnswers(text);
+  if (TIP_OR_FINALIZED_REFUSAL.test(text)) {
+    if (answers.length === 0) return "temporary";
+    const categories = answers.map(byPatterns);
+    const isCredentialRefusal = (cause: string) => /HTTP_401|HTTP_403|http response status code 40[13]/i.test(cause);
+    if (categories.every((c, i) =>
+      c === "temporary" || (c === "persistent" && isCredentialRefusal(answers[i])))) {
+      return "temporary";
+    }
+  }
   if (answers.length === 0) return byPatterns(text);
-  const around = byPatterns(text.replace(URL_ANSWER, " "));
+
+  const endpointPattern = new RegExp(ENDPOINT_ANSWER.source, "g");
+  const around = byPatterns(text.replace(endpointPattern, " "));
   let worst: FailureCategory | null = around === "unclassified" ? null : around;
-  for (const a of answers) worst = worse(worst, byPatterns(a));
+  for (const answer of answers) worst = worse(worst, byPatterns(answer));
   return worst ?? "unclassified";
 }
 
@@ -336,6 +370,7 @@ export async function runDailyWithRetries(
   const deadlineMs = CONFIG.RUN_DEADLINE_MINUTES * MINUTE_MS;
 
   const firstStart = opts.runStart ?? now();
+  const pendingCounterCheckDays = opts.pendingCounterCheckDays ?? new Map<string, number[]>();
   const loopStartMs = now().getTime();
   const waited: number[] = [];
   let longestAttemptMs = 0;
@@ -355,7 +390,9 @@ export async function runDailyWithRetries(
 
     let result: PipelineResult;
     try {
-      result = await run({ ...opts, runStart: firstStart, attempt, deferEndOfRun: true });
+      result = await run({
+        ...opts, runStart: firstStart, attempt, deferEndOfRun: true, pendingCounterCheckDays,
+      });
     } catch (e: any) {
       // The run threw before it could return a summary (the warehouse could not be reached, a code
       // defect). It is an attempt like any other, with one failed unit that carries the message.

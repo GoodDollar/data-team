@@ -253,6 +253,11 @@ export interface PipelineOpts {
    */
   attempt?: number;
   /**
+   * Retry state for the daily counter check, keyed by chain id and lowercased oracle address.
+   * Days left unreadable stay here so a later read-end cannot move the check past them.
+   */
+  pendingCounterCheckDays?: Map<string, number[]>;
+  /**
    * Set by the retry loop: the run's end-of-run steps that belong to the whole run and not to one
    * attempt (the freshness check and the reorganisation warning) are left to `finishDailyRun`,
    * which the loop calls once after the last attempt. Left out, the run does them itself.

@@ -1629,7 +1629,7 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   // chain that failed or read nothing would report a mismatch that is expected noise. A mismatch
   // or an unreadable contract is a failed unit, so the run exits nonzero (counter-check.ts).
   if (opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined) {
-    for (const outcome of await checkCountersAfterDaily(inScope, summary, runStart)) {
+    for (const outcome of await checkCountersAfterDaily(inScope, summary, runStart, opts.pendingCounterCheckDays)) {
       summary.add(outcome);
     }
   }
