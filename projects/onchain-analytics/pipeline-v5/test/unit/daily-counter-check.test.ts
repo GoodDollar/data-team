@@ -758,4 +758,25 @@ describe("CONTROLS: when the counter check must not run", () => {
     expect(recorder.of("eth_call"), "no eth_call").toHaveLength(0);
     expect(sim.rowsOf("OracleReconciliation")).toHaveLength(0);
   });
+
+  it("10. skips pending counter-check days when a retry attempt left an unfinished unit on the chain", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const { recorder } = arrange();
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pending = new Map<string, number[]>([[pendingKey, [1194, 1195]]]);
+    const summary = new RunSummary();
+    summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: HEAD - 100,
+    }));
+    summary.add(unit("failed", RAW_LOGS_TABLE, "DUPLICATE_KEYS: extra rows", {
+      chainId: NETWORKS.CELO.chainId, step: "duplicate_check", source: "bigquery",
+    }));
+
+    const units = await checkCountersAfterDaily([NETWORKS.CELO], summary, new Date(RUN_AT), pending);
+
+    expect(units).toEqual([]);
+    expect(recorder.of("eth_call"), "no contract read on an unclean retry").toHaveLength(0);
+    expect(pending.get(pendingKey), "pending days stay queued for the next clean attempt").toEqual([1194, 1195]);
+  });
 });

@@ -791,6 +791,17 @@ describe("CONTROLS: when the re-scan must not run", () => {
 
     expect(result.totalRows, "the one log the re-scan saved").toBe(1);
   });
+
+  it("10f. a BigQuery failure during the re-scan attributes the failed unit to bigquery", async () => {
+    arrange({ primaryLogs: [], rpcLogs: [L2] });
+    failOnce((sql) => sql.includes("SELECT tx_hash, log_index FROM"), "timeout reading stored keys");
+
+    const result = await runPipeline(DAILY);
+
+    const rescanUnit = result.summary.units.find((u) => u.step === "rescan");
+    expect(rescanUnit).toBeDefined();
+    expect(rescanUnit?.source).toBe("bigquery");
+  });
 });
 
 describe("CONTROL: the stored-keys statement is read from the statement itself", () => {

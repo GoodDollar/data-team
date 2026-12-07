@@ -189,6 +189,7 @@ export async function rescanPreviousDay(
   let captureId = "";
   let head: number | null = null;
   let sourceId = `rpc:${hostsOf(urls)}`;
+  let failureSource = sourceId;
   let logsSeen = 0;
   let chunksPlanned = 0;
   let chunksOk = 0;
@@ -372,12 +373,14 @@ export async function rescanPreviousDay(
 
     // ---------------------------------------------------------------------------- compare
     const [window] = windowsForDays([day], CONFIG.MERGE_PADDING_DAYS);
+    failureSource = "bigquery";
     const stored = await storedLogKeys(network.chainId, from, to, window);
     // A log counts as stored only when its transaction is stored too. RawLogs saves before
     // Transactions, so a save that failed between the two leaves logs whose transactions are missing,
     // and a retry that looked at RawLogs alone would never fill them in. Offering such a log again is
     // safe: the insert-only save skips its stored log row and inserts only the transaction.
     const storedTx = await storedTxHashes(network.chainId, from, to, window);
+    failureSource = `rpc:${hostsOf(urls)}`;
     const missing = [...union.entries()]
       .filter(([k, l]) => !stored.has(k) || !storedTx.has(String(l.transactionHash).toLowerCase()))
       .map(([, l]) => l);
@@ -437,6 +440,7 @@ export async function rescanPreviousDay(
         offeredLogs.push(...rows);
         writer.offer(captureId, rows, txRows, t.address);
       }
+      failureSource = "bigquery";
       await writer.save();
     }
 
@@ -467,6 +471,7 @@ export async function rescanPreviousDay(
 
     // Each grain is marked only once its row is written, so a failure part way records the grain
     // still missing a row and never writes a second, contradicting row for one already written.
+    failureSource = "bigquery";
     for (const row of coverageRows("complete", message)) {
       await recordCoverage(row);
       recorded.add(row.targetTable);
@@ -493,7 +498,7 @@ export async function rescanPreviousDay(
     }
     return done([unit("failed", RAW_LOGS_TABLE, detail, {
       chainId: network.chainId, fromBlock: range?.from, toBlock: range?.to,
-      step: "rescan", source: `rpc:${hostsOf(urls)}`,
+      step: "rescan", source: failureSource,
     })]);
   }
 }

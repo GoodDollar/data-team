@@ -255,7 +255,9 @@ export async function alertReorgSuspected(
     if (size(last) + line.length + 1 <= STOP_ALERT_LIMIT) { last.push(line); }
     else if (sections.length < MAX_SECTIONS) { sections.push([line]); }
     else {
-      last.push(`... and ${lines.length - listed} more contract(s); the run log lists them all`);
+      if (lines.length > listed) {
+        last.push(`... and ${lines.length - listed} more contract(s); the run log lists them all`);
+      }
       break;
     }
     if (line !== foot) listed += 1;

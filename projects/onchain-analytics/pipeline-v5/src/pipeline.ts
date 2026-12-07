@@ -1230,9 +1230,9 @@ async function captureBatch(
       results.set(s.member.address, failedUnit(s, e));
       continue;
     }
-    if (verdict.assurance !== "C") graded.push({ grade: verdict.assurance, captureId: s.captureId });
     try {
       results.set(s.member.address, await s.record(verdict, writer.countsFor(s.captureId)));
+      if (verdict.assurance !== "C") graded.push({ grade: verdict.assurance, captureId: s.captureId });
     } catch (e: any) {
       results.set(s.member.address, failedUnit(s, e));
     }
@@ -1640,7 +1640,10 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
         const captureFailed = captured.some((outcome) =>
           outcome.kind === "failed" || outcome.kind === "incomplete" || outcome.kind === "refused_budget");
         const pendingCaptureEnd = opts.pendingRescanCaptureEnds?.get(network.chainId);
-        const captureEnd = pendingCaptureEnd ?? ("captureEnd" in plan ? plan.captureEnd : undefined);
+        const planCaptureEnd = "captureEnd" in plan ? plan.captureEnd : undefined;
+        const captureEnd = pendingCaptureEnd !== undefined && planCaptureEnd !== undefined
+          ? Math.max(pendingCaptureEnd, planCaptureEnd)
+          : (pendingCaptureEnd ?? planCaptureEnd);
         if ((captureFailed && pendingCaptureEnd === undefined) || captureEnd === undefined) {
           const reason = "skip" in plan ? plan.skip : "the chain's capture left an unfinished unit";
           log.warn(`Re-scan of the previous day skipped on ${network.name}: ${reason}`);

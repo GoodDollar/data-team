@@ -179,13 +179,13 @@ export async function checkCountersAfterDaily(
     }
     const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
     const pendingDays = pendingCounterCheckDays?.get(pendingKey) ?? [];
-    if (pendingDays.length === 0 && chainsIngestedCleanly(summary, [network]).length === 0) {
-      const problem = summary.units.find((u) =>
-        u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
+    const unfinished = summary.units.find((u) =>
+      u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
+    if (unfinished || (pendingDays.length === 0 && chainsIngestedCleanly(summary, [network]).length === 0)) {
       log.warn(
         `Counter check skipped on ${network.name}: ` +
-        (problem
-          ? `the run left a ${problem.kind} unit on the chain (first: ${problem.detail.slice(0, 200)})`
+        (unfinished
+          ? `the run left a ${unfinished.kind} unit on the chain (first: ${unfinished.detail.slice(0, 200)})`
           : "the run completed no RawLogs read on the chain")
       );
       continue;
