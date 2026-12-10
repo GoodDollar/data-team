@@ -22,7 +22,7 @@
     "@google-cloud/bigquery": "^7.9.1",
     "csv-parse": "7.0.3",
     "dotenv": "^16.4.7",
-    "viem": "^2.21.0"
+    "viem": "^2.58.10"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
