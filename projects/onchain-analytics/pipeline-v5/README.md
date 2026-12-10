@@ -221,9 +221,11 @@ attempt, and an unknown or persistent attempt cause wins over a temporary one. W
 not override those endpoint or attempt causes. A temporary problem beside a persistent or
 unclassified one is not retried. Four texts are decided by more than their own words:
 
-- A `Finalized block unavailable` or `Chain tip unavailable` refusal is always temporary, even when
-  one of the urls named inside it answered `HTTP_401` or `HTTP_403`: the other urls may answer on
-  the next attempt. A bare 401 or 403 anywhere else is persistent.
+- A `Finalized block unavailable` or `Chain tip unavailable` refusal is temporary when at least one
+  url failed temporarily (including `unusable finalized block` answers) and every other url was
+  temporary or `HTTP_401` / `HTTP_403`: the other urls may answer on the next attempt. If every url
+  refused credentials with `HTTP_401` or `HTTP_403`, or a bare 401/403 appears anywhere else, it
+  stays persistent.
 - The duplicate check that reports "it read no rows over days this save offered rows on" is what a
   failed save leaves behind on an empty table. When the same attempt has a `SAVE_FAILED` on the same
   chain, the check takes the worst category of those save failures (so a temporary save failure is
@@ -249,8 +251,9 @@ the job's 350-minute limit, and then there is no final `PipelineRuns` row and no
 (the earlier attempts are already recorded). Every attempt reads from the coverage frontier again, so
 an attempt writes only what the earlier ones did not, and every attempt uses the first attempt's start
 time, so a retry that crosses midnight UTC still re-scans the same previous day and carries forward
-counter-check days left unreadable by earlier attempts, even when its finalized read crosses protocol noon
-(`runStart` and `pendingCounterCheckDays` in the pipeline options). The schema check that `daily` used
+counter-check days and unresolved read-end blocks left unreadable by earlier attempts, even when
+its finalized read crosses protocol noon or regresses (`runStart`, `pendingCounterCheckDays`, and
+`pendingCounterCheckReadEnds` in the pipeline options). The schema check that `daily` used
 to make before the loop is now made at the start
 of each attempt only, so a warehouse error there is retried like any other temporary problem.
 A duplicate check that could not run is run again by the next attempt over the same days, even when

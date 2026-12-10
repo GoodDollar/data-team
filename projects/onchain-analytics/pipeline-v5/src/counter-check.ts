@@ -167,7 +167,8 @@ export async function checkCountersAfterDaily(
   networks: NetworkConfig[],
   summary: RunSummary,
   runStartedAt: Date,
-  pendingCounterCheckDays?: Map<string, number[]>
+  pendingCounterCheckDays?: Map<string, number[]>,
+  pendingCounterCheckReadEnds?: Map<string, number>,
 ): Promise<UnitOutcome[]> {
   const units: UnitOutcome[] = [];
 
@@ -179,9 +180,11 @@ export async function checkCountersAfterDaily(
     }
     const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
     const pendingDays = pendingCounterCheckDays?.get(pendingKey) ?? [];
+    const pendingReadEnd = pendingCounterCheckReadEnds?.get(pendingKey);
+    const hasPending = pendingDays.length > 0 || pendingReadEnd !== undefined;
     const unfinished = summary.units.find((u) =>
       u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
-    if (unfinished || (pendingDays.length === 0 && chainsIngestedCleanly(summary, [network]).length === 0)) {
+    if (unfinished || (!hasPending && chainsIngestedCleanly(summary, [network]).length === 0)) {
       log.warn(
         `Counter check skipped on ${network.name}: ` +
         (unfinished
@@ -195,6 +198,7 @@ export async function checkCountersAfterDaily(
         u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
         (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
       .map((u) => u.toBlock as number);
+    if (pendingReadEnd !== undefined) readEnds.push(pendingReadEnd);
     if (readEnds.length === 0 && pendingDays.length === 0) {
       log.warn(
         `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
@@ -212,6 +216,7 @@ export async function checkCountersAfterDaily(
       );
       const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
       if (!Number.isFinite(readEndSeconds)) {
+        pendingCounterCheckReadEnds?.set(pendingKey, readEnd);
         const detail =
           `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
           `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
@@ -234,6 +239,7 @@ export async function checkCountersAfterDaily(
     const days = [...new Set([...pendingDays, ...selectedDays])].sort((a, b) => a - b);
     if (days.length === 0) continue;
     pendingCounterCheckDays?.set(pendingKey, days);
+    if (pendingCounterCheckDays) pendingCounterCheckReadEnds?.delete(pendingKey);
 
     let report: VerificationReport;
     try {
@@ -265,9 +271,11 @@ export async function checkCountersAfterDaily(
           { chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId) }));
       }
     }
-    if (pendingCounterCheckDays) {
-      if (owed.length === 0) pendingCounterCheckDays.delete(pendingKey);
-      else pendingCounterCheckDays.set(pendingKey, days);
+    if (owed.length === 0) {
+      pendingCounterCheckDays?.delete(pendingKey);
+      pendingCounterCheckReadEnds?.delete(pendingKey);
+    } else {
+      pendingCounterCheckDays?.set(pendingKey, days);
     }
     units.push(...owed);
     if (owed.length === 0) {

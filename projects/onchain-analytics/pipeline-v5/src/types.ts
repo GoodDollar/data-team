@@ -258,6 +258,11 @@ export interface PipelineOpts {
    */
   pendingCounterCheckDays?: Map<string, number[]>;
   /**
+   * Retry state for the daily counter check when the read-end block timestamp lookup fails before
+   * protocol days can be selected, keyed by chain id and lowercased oracle address.
+   */
+  pendingCounterCheckReadEnds?: Map<string, number>;
+  /**
    * Retry state for the previous-day re-scan, keyed by chain id. A failed re-scan keeps the last
    * settled capture boundary so a later attempt can retry it even when capture has no new blocks.
    */

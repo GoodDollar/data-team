@@ -833,16 +833,20 @@ describe("every attempt gets the first attempt's start", () => {
     expect(DAILY_OPTS.runStart).toBeUndefined();
   });
 
-  it("shares pending counter-check days across attempts", async () => {
+  it("shares pending counter-check days and read ends across attempts", async () => {
     useFakeTime();
     const { runDailyWithRetries } = await retry();
     const seen: PipelineOpts[] = [];
     const key = `${CELO_CHAIN_ID}:${UBI}`;
     const run = async (opts: PipelineOpts): Promise<PipelineResult> => {
       seen.push(opts);
-      if (opts.attempt === 1) opts.pendingCounterCheckDays?.set(key, [1194, 1195]);
+      if (opts.attempt === 1) {
+        opts.pendingCounterCheckDays?.set(key, [1194, 1195]);
+        opts.pendingCounterCheckReadEnds?.set(key, 40_100_000);
+      }
       if (opts.attempt === 2) {
         expect(opts.pendingCounterCheckDays?.get(key)).toEqual([1194, 1195]);
+        expect(opts.pendingCounterCheckReadEnds?.get(key)).toBe(40_100_000);
       }
       return resultOf(opts.attempt === 1
         ? [problem("COUNTER_CHECK_UNREADABLE: a temporary counter read failure", { step: "counter_check", address: UBI })]
@@ -854,6 +858,8 @@ describe("every attempt gets the first attempt's start", () => {
     expect(seen).toHaveLength(2);
     expect(seen[0].pendingCounterCheckDays).toBeInstanceOf(Map);
     expect(seen[0].pendingCounterCheckDays).toBe(seen[1].pendingCounterCheckDays);
+    expect(seen[0].pendingCounterCheckReadEnds).toBeInstanceOf(Map);
+    expect(seen[0].pendingCounterCheckReadEnds).toBe(seen[1].pendingCounterCheckReadEnds);
   });
 
   /** A fake chain for a whole daily run: block n has the timestamp of the first block of 2026-06-08 plus n minus FIRST_BLOCK seconds. */
@@ -971,6 +977,107 @@ describe("every attempt gets the first attempt's start", () => {
     expect(reader.called).toBe(1);
     expect(wire.of("eth_getLogs").length, "the retry repeated the pending re-scan").toBeGreaterThan(0);
     expect(pendingRescans.size).toBe(0);
+  });
+
+  it("retries an unresolved counter-check read-end timestamp across attempts when finalized regresses and another chain completes", async () => {
+    useFakeTime("2026-06-10T03:00:00Z");
+    const { runDailyWithRetries } = await retry();
+    await ensureInfraTables();
+    const XDC_CHAIN_ID = 50;
+    const XDC_CONTRACT = "0x22867567e2d80f2049200e25c6f31cb6ec2f0faf";
+    const XDC_URLS = NETWORKS.XDC.readers.rpcUrls;
+    const XDC_FRONTIER = 99_990_000;
+    const XDC_BASE_HEAD = 100_000_000;
+
+    // Only Celo's UBIScheme oracle is active so XDC completing does not run a second oracle check.
+    ORACLES.push(oraclesBefore.find((o) => o.network.chainId === CELO_CHAIN_ID && o.kind === "ubi_daily")!);
+
+    sim.rowsOf("IngestionCoverage").push(
+      {
+        capture_id: "seed-ubi", run_id: "seed-run", chain_id: CELO_CHAIN_ID, target_table: RAW_LOGS_TABLE,
+        contract_address: UBI, from_block: 1, to_block: FIRST_BLOCK - 1_000, status: "complete",
+        skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+      },
+      {
+        capture_id: "seed-xdc", run_id: "seed-run", chain_id: XDC_CHAIN_ID, target_table: RAW_LOGS_TABLE,
+        contract_address: XDC_CONTRACT, from_block: 1, to_block: XDC_FRONTIER, status: "complete",
+        skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+      },
+    );
+
+    const celoReadEnd = TIP - NETWORKS.CELO.finality.blocks;
+    let xdcHeightCalls = 0;
+    setWorkerRunner(async (req: any) => {
+      if (req.op !== "height") throw new Error(`unexpected worker op ${req.op}`);
+      if (String(req.url).includes("xdc")) {
+        xdcHeightCalls += 1;
+        return { ok: true, height: XDC_BASE_HEAD + xdcHeightCalls * 100, ms: 1 };
+      }
+      return { ok: true, height: TIP, ms: 1 };
+    });
+
+    const celoUrls = NETWORKS.CELO.readers.rpcUrls;
+    let celoFinalizedCalls = 0;
+    let readEndTimestampCalls = 0;
+    const hex = (n: number) => "0x" + n.toString(16);
+    const wire = makeWireRecorder({
+      answers: {
+        eth_blockNumber: () => hex(TIP),
+        eth_getBlockByNumber: (params: unknown[], url: string) => {
+          if (params[0] === "finalized") {
+            if (XDC_URLS.includes(url)) return { number: hex(XDC_BASE_HEAD + 10_000), hash: hash32("xdc-fin") };
+            const round = Math.floor(celoFinalizedCalls / celoUrls.length);
+            celoFinalizedCalls += 1;
+            // Attempt 1 captures Celo up to celoReadEnd; attempts 2 and 3 regress finalized below it.
+            const block = round === 0 ? TIP - 100 : celoReadEnd - 6_000;
+            return { number: hex(block), hash: hash32(`celo-fin-${round}`) };
+          }
+          const n = Number(params[0]);
+          if (n === celoReadEnd) {
+            readEndTimestampCalls += 1;
+            // Fail timestamp lookup across attempts 1 and 2, succeed on attempt 3.
+            if (readEndTimestampCalls <= celoUrls.length * 4) throw new Error("RPC_TIMEOUT");
+          }
+          return n > TIP ? null : { number: hex(n), hash: hash32(`b${n}`), timestamp: hex(tsOf(n)) };
+        },
+        eth_getLogs: () => [],
+      },
+    });
+    setRpcTransport(wire.transport);
+    readerGiving([]);
+
+    const verifiedDays: number[][] = [];
+    hooks.verify = async (opts: any) => {
+      verifiedDays.push(opts.days);
+      return {
+        outcome: "clean",
+        checks: [{ days: opts.days.map((day: number) => ({ day })), discrepantUnits: 0 }],
+        summary: `${opts.days.length} days matched`,
+      };
+    };
+
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>();
+    const { records, recordAttempt } = recorder();
+
+    const result = await runDailyWithRetries(
+      {
+        mode: "daily", chains: ["CELO", "XDC"], addresses: [UBI, XDC_CONTRACT],
+        pendingCounterCheckDays: pendingDays, pendingCounterCheckReadEnds: pendingReadEnds,
+      },
+      runPipeline,
+      recordAttempt,
+    );
+
+    // Attempt 1 fails timestamp lookup; attempt 2 has Celo nothing_to_fetch + XDC completed and MUST still fail
+    // instead of exiting 0; attempt 3 resolves the preserved readEnd timestamp, runs verify, clears state, and exits 0.
+    expect(records.map((r) => r.exitCode)).toEqual([1, 1, 0]);
+    expect(result.exitCode).toBe(0);
+    expect(result.attempts).toBe(3);
+    expect(verifiedDays).toHaveLength(1);
+    expect(verifiedDays[0]).toHaveLength(2);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
   });
 
   it("runPipeline uses the start it is given, and takes its own when it is given none", async () => {
@@ -1611,16 +1718,57 @@ describe("HyperSync's own client errors and node lag are temporary", () => {
   });
 });
 
-describe("a node that answered 401 or 403 does not make a tip or finalized-block refusal persistent", () => {
-  it("classifies both refusals as temporary even with an HTTP_401 or HTTP_403 inside", async () => {
+describe("a node that answered 401 or 403 does not make a tip or finalized-block refusal persistent when another node failed temporarily", () => {
+  it("classifies mixed temporary and 401/403 endpoint refusals as temporary", async () => {
     const { classifyFailure, classifyUnit } = await retry();
     const finalized =
       `StaticOracle ${A} on CELO: Finalized block unavailable for CELO: forno.celo.org: HTTP_401 unauthorized | ` +
       "celo.drpc.org: null result, recorded as a negative requiring confirmation";
-    const tip = "Chain tip unavailable for CELO: https://x: HTTP_403 forbidden";
+    const tip = "Chain tip unavailable for CELO: https://x: HTTP_403 forbidden | https://y: RPC_TIMEOUT aborted";
     expect(classifyFailure(finalized)).toBe("temporary");
     expect(classifyFailure(tip)).toBe("temporary");
     expect(classifyUnit(unit("failed", RAW_LOGS_TABLE, finalized))).toBe("temporary");
+  });
+
+  it("classifies all-401/403 endpoint refusals as persistent so credential failures stop at once", async () => {
+    const { classifyFailure, classifyUnit } = await retry();
+    const singleTip = "Chain tip unavailable for CELO: https://x: HTTP_403 forbidden";
+    const allFinalized =
+      `StaticOracle ${A} on CELO: Finalized block unavailable for CELO: ` +
+      "forno.celo.org: HTTP_401 unauthorized | celo.drpc.org: HTTP_403 forbidden";
+    const mixedUnclassified =
+      "Finalized block unavailable for CELO: forno.celo.org: RPC_TIMEOUT aborted | celo.drpc.org: unexpected error";
+    const credAndUnclassified =
+      "Finalized block unavailable for CELO: forno.celo.org: HTTP_401 unauthorized | celo.drpc.org: unexpected error";
+    expect(classifyFailure(singleTip)).toBe("persistent");
+    expect(classifyFailure(allFinalized)).toBe("persistent");
+    expect(classifyUnit(unit("failed", RAW_LOGS_TABLE, allFinalized))).toBe("persistent");
+    expect(classifyFailure(mixedUnclassified)).toBe("unclassified");
+    expect(classifyFailure(credAndUnclassified)).toBe("persistent");
+  });
+
+  it("classifies unusable finalized block answers from getFinalizedBlock as temporary", async () => {
+    const { classifyFailure, classifyUnit } = await retry();
+    const zeroAndEmpty =
+      `StaticOracle ${A} on CELO: Finalized block unavailable for CELO: ` +
+      "forno.celo.org: unusable finalized block {\"number\":\"0x0\"} | " +
+      "celo.drpc.org: unusable finalized block {\"number\":\"\"}";
+    const singleZero = "Finalized block unavailable for CELO: forno.celo.org: unusable finalized block {\"number\":\"0x0\"}";
+    const mixedWith401 =
+      "Finalized block unavailable for CELO: forno.celo.org: HTTP_401 unauthorized | " +
+      "celo.drpc.org: unusable finalized block {\"number\":\"0x0\"}";
+    expect(classifyFailure(zeroAndEmpty)).toBe("temporary");
+    expect(classifyUnit(unit("failed", RAW_LOGS_TABLE, zeroAndEmpty))).toBe("temporary");
+    expect(classifyFailure(singleZero)).toBe("temporary");
+    expect(classifyFailure(mixedWith401)).toBe("temporary");
+  });
+
+  it("keeps persistent host-less refusals and persistent outer wrappers persistent", async () => {
+    const { classifyFailure } = await retry();
+    expect(classifyFailure("Chain tip unavailable for CELO: HTTP_401 unauthorized")).toBe("persistent");
+    expect(classifyFailure("Finalized block unavailable for CELO: TypeError: Invalid URL")).toBe("persistent");
+    expect(classifyFailure("Chain tip unavailable for CELO. Refusing to read.")).toBe("temporary");
+    expect(classifyFailure("Access Denied: Chain tip unavailable for CELO: forno.celo.org: RPC_TIMEOUT")).toBe("persistent");
   });
 
   it("a bare 401 or 403 stays persistent, and so does a permission text beside a refusal in another wrapper", async () => {

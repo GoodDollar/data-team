@@ -102,14 +102,16 @@ const TEMPORARY = new RegExp([
   "unconfirmed_empty", "rollback_eligible", "REFUTED", "WRITE_LOCK_REFUSED",
   "highest head the rpc urls report",
   "finalized block \\d+ is \\d+ blocks behind head",
+  "unusable finalized block",
   "http response status code (?:429|5\\d\\d)", "error sending request", "execute http req",
   "BAD_JSON", "header not found", "missing trie node", "unknown block",
 ].join("|"), "i");
 
 /**
  * The chain-tip and finalized-block refusals (pipeline.ts). Each names what every url said, so a
- * 401 or 403 from one of them is inside the text. They are temporary: the phrase comes first in the
- * text, after at most the contract's own label, and is checked before the persistent list.
+ * 401 or 403 from one of them is inside the text. They are temporary when at least one url failed
+ * temporarily and every other url was temporary or a 401/403 credential refusal; if every url
+ * refused credentials, the failure stays persistent.
  */
 const TIP_OR_FINALIZED_REFUSAL = /^(?:[^:]*:\s*)?[^:]*?\b(?:Finalized block|Chain tip) unavailable for\b/i;
 
@@ -166,19 +168,22 @@ export function classifyFailure(text: string): FailureCategory {
   }
 
   const answers = endpointAnswers(text);
-  if (TIP_OR_FINALIZED_REFUSAL.test(text)) {
-    if (answers.length === 0) return "temporary";
-    const categories = answers.map(byPatterns);
-    const isCredentialRefusal = (cause: string) => /HTTP_401|HTTP_403|http response status code 40[13]/i.test(cause);
-    if (categories.every((c, i) =>
-      c === "temporary" || (c === "persistent" && isCredentialRefusal(answers[i])))) {
-      return "temporary";
-    }
-  }
   if (answers.length === 0) return byPatterns(text);
 
   const endpointPattern = new RegExp(ENDPOINT_ANSWER.source, "g");
   const around = byPatterns(text.replace(endpointPattern, " "));
+  if (TIP_OR_FINALIZED_REFUSAL.test(text) && around !== "persistent") {
+    const categories = answers.map(byPatterns);
+    const isCredentialRefusal = (cause: string) => /HTTP_401|HTTP_403|http response status code 40[13]/i.test(cause);
+    if (
+      categories.some((c) => c === "temporary") &&
+      categories.every((c, i) =>
+        c === "temporary" || (c === "persistent" && isCredentialRefusal(answers[i])))
+    ) {
+      return "temporary";
+    }
+  }
+
   let worst: FailureCategory | null = around === "unclassified" ? null : around;
   for (const answer of answers) worst = worse(worst, byPatterns(answer));
   return worst ?? "unclassified";
@@ -376,6 +381,7 @@ export async function runDailyWithRetries(
 
   const firstStart = opts.runStart ?? now();
   const pendingCounterCheckDays = opts.pendingCounterCheckDays ?? new Map<string, number[]>();
+  const pendingCounterCheckReadEnds = opts.pendingCounterCheckReadEnds ?? new Map<string, number>();
   const pendingRescanCaptureEnds = opts.pendingRescanCaptureEnds ?? new Map<number, number>();
   const loopStartMs = now().getTime();
   const waited: number[] = [];
@@ -398,7 +404,7 @@ export async function runDailyWithRetries(
     try {
       result = await run({
         ...opts, runStart: firstStart, attempt, deferEndOfRun: true,
-        pendingCounterCheckDays, pendingRescanCaptureEnds,
+        pendingCounterCheckDays, pendingCounterCheckReadEnds, pendingRescanCaptureEnds,
       });
     } catch (e: any) {
       // The run threw before it could return a summary (the warehouse could not be reached, a code
