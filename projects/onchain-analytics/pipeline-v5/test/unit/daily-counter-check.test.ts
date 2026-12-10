@@ -895,4 +895,63 @@ describe("CONTROLS: when the counter check must not run", () => {
     expect(pendingReadEnds.size).toBe(0);
     expect(pendingDays.size).toBe(0);
   });
+
+  it("13. queues a completed oracle read-end when a re-scan or duplicate check fails, then validates on a clean nothing_to_fetch retry", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger } = arrange();
+    for (const day of [D - 3, D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>();
+    const runStartedAt = new Date(RUN_AT);
+    const capturedBlock = FIRST + 43_201; // 40055546
+    const smallerBlock = FIRST + 43_199;  // 40055544
+
+    // Attempt 1: oracle RawLogs completed, but re-scan failed on the chain.
+    const rescanFailed = new RunSummary();
+    rescanFailed.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: capturedBlock,
+    }));
+    rescanFailed.add(unit("failed", RAW_LOGS_TABLE, "RESCAN_FAILED: timeout", {
+      chainId: NETWORKS.CELO.chainId, step: "rescan",
+    }));
+    const first = await checkCountersAfterDaily(
+      [NETWORKS.CELO], rescanFailed, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(first).toEqual([]);
+    expect(recorder.of("eth_call"), "deferred while chain is unclean").toHaveLength(0);
+    expect(pendingReadEnds.get(pendingKey)).toBe(capturedBlock);
+
+    // Attempt 2: duplicate check failed with a smaller oracle capture; larger pending read-end is kept.
+    const dupCheckFailed = new RunSummary();
+    dupCheckFailed.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: smallerBlock,
+    }));
+    dupCheckFailed.add(unit("failed", RAW_LOGS_TABLE, "DUPLICATE_CHECK_FAILED: timeout", {
+      chainId: NETWORKS.CELO.chainId, step: "duplicate_check", source: "bigquery",
+    }));
+    const second = await checkCountersAfterDaily(
+      [NETWORKS.CELO], dupCheckFailed, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(second).toEqual([]);
+    expect(recorder.of("eth_call"), "still deferred while chain is unclean").toHaveLength(0);
+    expect(pendingReadEnds.get(pendingKey), "preserves the larger pending read-end").toBe(capturedBlock);
+
+    // Attempt 3: clean retry with only nothing_to_fetch runs using the preserved read-end and clears it.
+    const cleanNoop = new RunSummary();
+    cleanNoop.add(unit("nothing_to_fetch", RAW_LOGS_TABLE, "bound regressed", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address,
+    }));
+    const third = await checkCountersAfterDaily(
+      [NETWORKS.CELO], cleanNoop, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(third).toEqual([]);
+    expect(recorder.of("eth_getBlockByNumber").map((c) => Number(c.params[0]))).toContain(capturedBlock);
+    expect(claimerDaysAsked(recorder)).toEqual([D - 2, D - 1]);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
+  });
 });

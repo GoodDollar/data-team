@@ -1080,6 +1080,130 @@ describe("every attempt gets the first attempt's start", () => {
     expect(pendingDays.size).toBe(0);
   });
 
+  it("preserves a completed oracle read-end across an unclean attempt when finalized regresses and another chain completes", async () => {
+    useFakeTime("2026-06-10T03:00:00Z");
+    const { runDailyWithRetries } = await retry();
+    await ensureInfraTables();
+    const XDC_CHAIN_ID = 50;
+    const XDC_CONTRACT = "0x22867567e2d80f2049200e25c6f31cb6ec2f0faf";
+    const XDC_URLS = NETWORKS.XDC.readers.rpcUrls;
+    const XDC_FRONTIER = 99_990_000;
+    const XDC_BASE_HEAD = 100_000_000;
+
+    // Only Celo's UBIScheme oracle is active so XDC completing does not run a second oracle check.
+    ORACLES.push(oraclesBefore.find((o) => o.network.chainId === CELO_CHAIN_ID && o.kind === "ubi_daily")!);
+
+    sim.rowsOf("IngestionCoverage").push(
+      {
+        capture_id: "seed-ubi", run_id: "seed-run", chain_id: CELO_CHAIN_ID, target_table: RAW_LOGS_TABLE,
+        contract_address: UBI, from_block: 1, to_block: FIRST_BLOCK - 1_000, status: "complete",
+        skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+      },
+      {
+        capture_id: "seed-xdc", run_id: "seed-run", chain_id: XDC_CHAIN_ID, target_table: RAW_LOGS_TABLE,
+        contract_address: XDC_CONTRACT, from_block: 1, to_block: XDC_FRONTIER, status: "complete",
+        skipped_ranges: "[]", started_at: "2026-06-01T00:00:00Z",
+      },
+    );
+
+    const celoReadEnd = TIP - NETWORKS.CELO.finality.blocks;
+    let xdcHeightCalls = 0;
+    setWorkerRunner(async (req: any) => {
+      if (req.op !== "height") throw new Error(`unexpected worker op ${req.op}`);
+      if (String(req.url).includes("xdc")) {
+        xdcHeightCalls += 1;
+        return { ok: true, height: XDC_BASE_HEAD + xdcHeightCalls * 100, ms: 1 };
+      }
+      return { ok: true, height: TIP, ms: 1 };
+    });
+
+    const celoUrls = NETWORKS.CELO.readers.rpcUrls;
+    let celoHeadCalls = 0;
+    let celoFinalizedCalls = 0;
+    const hex = (n: number) => "0x" + n.toString(16);
+    const wire = makeWireRecorder({
+      answers: {
+        eth_blockNumber: (_params: unknown[], url: string) => {
+          if (celoUrls.includes(url)) {
+            celoHeadCalls += 1;
+            // Fail Celo's re-scan head probe on attempt 1 so the chain finishes with RESCAN_FAILED.
+            if (celoHeadCalls <= celoUrls.length) throw new Error("RPC_TIMEOUT");
+          }
+          return hex(TIP);
+        },
+        eth_getBlockByNumber: (params: unknown[], url: string) => {
+          if (params[0] === "finalized") {
+            if (XDC_URLS.includes(url)) return { number: hex(XDC_BASE_HEAD + 10_000), hash: hash32("xdc-fin") };
+            const round = Math.floor(celoFinalizedCalls / celoUrls.length);
+            celoFinalizedCalls += 1;
+            // Attempt 1 captures Celo up to celoReadEnd; attempts 2 and 3 regress finalized below it.
+            const block = round === 0 ? TIP - 100 : celoReadEnd - 6_000;
+            return { number: hex(block), hash: hash32(`celo-fin-${round}`) };
+          }
+          const n = Number(params[0]);
+          return n > TIP ? null : { number: hex(n), hash: hash32(`b${n}`), timestamp: hex(tsOf(n)) };
+        },
+        eth_getLogs: () => [],
+      },
+    });
+    setRpcTransport(wire.transport);
+    readerGiving([]);
+
+    const verifiedDays: number[][] = [];
+    hooks.verify = async (opts: any) => {
+      verifiedDays.push(opts.days);
+      if (verifiedDays.length === 1) {
+        return {
+          outcome: "finding",
+          chainsSelected: ["CELO"],
+          chainsWithNoOracle: [],
+          oraclesSelected: 1,
+          checks: [{
+            chainId: CELO_CHAIN_ID, network: "CELO", contractAddress: UBI, kind: "ubi_daily",
+            comparedUnits: opts.days.length, matchedUnits: 0, discrepantUnits: 0,
+            unreadableUnits: opts.days.length, outcome: "unreadable", detail: "rpc timeout",
+          }],
+          comparedUnits: opts.days.length,
+          matchedUnits: 0,
+          discrepantUnits: 0,
+          unreadableUnits: opts.days.length,
+          oraclesWithNothingToCompare: 0,
+          summary: `${opts.days.length} unreadable`,
+        };
+      }
+      return {
+        outcome: "clean",
+        checks: [{ days: opts.days.map((day: number) => ({ day })), discrepantUnits: 0 }],
+        summary: `${opts.days.length} days matched`,
+      };
+    };
+
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>();
+    const { records, recordAttempt } = recorder();
+
+    const result = await runDailyWithRetries(
+      {
+        mode: "daily", chains: ["CELO", "XDC"], addresses: [UBI, XDC_CONTRACT],
+        pendingCounterCheckDays: pendingDays, pendingCounterCheckReadEnds: pendingReadEnds,
+      },
+      runPipeline,
+      recordAttempt,
+    );
+
+    // Attempt 1 completes Celo oracle capture + fails re-scan (skips verify, preserves readEnd).
+    // Attempt 2 has Celo nothing_to_fetch + XDC completed; preserved readEnd runs verify and fails (not silent exit 0).
+    // Attempt 3 re-runs verify cleanly, clears pending state, and exits 0.
+    expect(records.map((r) => r.exitCode)).toEqual([1, 1, 0]);
+    expect(result.exitCode).toBe(0);
+    expect(result.attempts).toBe(3);
+    expect(verifiedDays).toHaveLength(2);
+    expect(verifiedDays[0]).toHaveLength(2);
+    expect(verifiedDays[1]).toEqual(verifiedDays[0]);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
+  });
+
   it("runPipeline uses the start it is given, and takes its own when it is given none", async () => {
     let seen: Date | null = null;
     hooks.counter = async (_chains: unknown, _summary: unknown, runStart: Date) => { seen = runStart; return []; };

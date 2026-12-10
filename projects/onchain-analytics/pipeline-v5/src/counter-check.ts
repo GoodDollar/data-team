@@ -182,9 +182,18 @@ export async function checkCountersAfterDaily(
     const pendingDays = pendingCounterCheckDays?.get(pendingKey) ?? [];
     const pendingReadEnd = pendingCounterCheckReadEnds?.get(pendingKey);
     const hasPending = pendingDays.length > 0 || pendingReadEnd !== undefined;
+    const readEnds = summary.units
+      .filter((u) =>
+        u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
+        (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
+      .map((u) => u.toBlock as number);
+    if (pendingReadEnd !== undefined) readEnds.push(pendingReadEnd);
     const unfinished = summary.units.find((u) =>
       u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
     if (unfinished || (!hasPending && chainsIngestedCleanly(summary, [network]).length === 0)) {
+      if (unfinished && readEnds.length > 0) {
+        pendingCounterCheckReadEnds?.set(pendingKey, Math.max(...readEnds));
+      }
       log.warn(
         `Counter check skipped on ${network.name}: ` +
         (unfinished
@@ -193,12 +202,6 @@ export async function checkCountersAfterDaily(
       );
       continue;
     }
-    const readEnds = summary.units
-      .filter((u) =>
-        u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
-        (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
-      .map((u) => u.toBlock as number);
-    if (pendingReadEnd !== undefined) readEnds.push(pendingReadEnd);
     if (readEnds.length === 0 && pendingDays.length === 0) {
       log.warn(
         `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
