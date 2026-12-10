@@ -71,6 +71,13 @@ export interface ReaderCapability {
    * obtainable on the chain: without one, every capture is grade C by construction, permanently.
    */
   hasIndependentConfirmingReader: boolean;
+  /**
+   * The second source a daily run re-reads the previous UTC day from, to insert what the first read
+   * left out. null where no re-scan is designed for this chain yet. It must differ from the kind of
+   * the chain's primary reader ("hypersync" where `hypersyncUrl` is set, "rpc" otherwise): a source
+   * cannot be a second look at itself.
+   */
+  rescanSource: "rpc" | "hypersync" | null;
   /** What is known about the readers, with the measurement behind it. */
   notes: string;
 }
@@ -203,18 +210,16 @@ export interface FetchResult {
  * partition guard because it eliminates no partitions. So the writing program computes the window
  * and writes it in as a constant, and this pipeline is that program. A window that does not cover
  * an already present row INSERTS A DUPLICATE under the same merge key, on an unguarded table too,
- * which is why the padding exists and why its measured bound is carried with it.
+ * which is why the padding exists and why its bound is stated in window.ts.
  */
 export interface MergeWindow {
   /** Inclusive lower bound, as a SQL TIMESTAMP literal body. */
   fromTs: string;
   /** Exclusive upper bound. */
   toTs: string;
-  /** The source rows' own span, before truncation and padding. Recorded on the coverage row. */
+  /** The source rows' own span, before truncation and padding. */
   sourceMinTs: string;
   sourceMaxTs: string;
-  /** Months of padding applied each side. */
-  paddingMonths: number;
 }
 
 export interface PipelineOpts {

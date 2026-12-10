@@ -57,21 +57,28 @@ The properties below follow from that, and every one of them is load bearing.
 
 | Property | Why |
 | - | - |
-| The write path is a staging table plus a `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions | Re-running a range is free, which is the precondition for everything else here |
-| Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written, truncated to whole months and padded one month each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured |
+| The write path is a staging table plus an **insert-only** `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions. A key already stored is skipped, never overwritten. **A chain saves once per table**, after every contract's rows for the chunk are in, and coverage still records each contract on its own | Re-running a range is free and changes nothing already stored, which is the precondition for everything else here. One save per chain rather than one per contract because BigQuery bills at least 10 MB per table per statement, so the number of statements is the cost. Each contract's inserted and skipped counts come from the keys the save reports back, and the coverage ledger is read once per chain in a daily run |
+| Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written: the whole UTC days they fall in, padded one day each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured. A stored row is matched when it sits within 1 to 2 days of the incoming one. The table is partitioned by month, so a day's save reads one monthly partition, two at a month edge, and a write spanning several months reads each of them |
 | Resume comes from the **coverage ledger**, never from `MAX(block_number)` | A watermark meaning "the furthest row I happen to hold" cannot represent a hole, and this pipeline has already created one |
 | A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
-| Buffers flush on a **block boundary** | A write never splits a block in the first place |
+| Each chain's save ends with a **duplicate-key check** over the days it wrote, plus a day either side | BigQuery enforces no unique key, so a duplicate never errors and counts just double. The check counts stored rows against distinct keys in `RawLogs` and `Transactions`. A duplicate fails the run and sends its own Slack alert (`DUPLICATE_KEYS`). A check that cannot run, or that reads no rows, fails the run too (`DUPLICATE_CHECK_FAILED`), and the run's failure alert carries it. It reads only those days, never all history. `repair` runs the same check once, at the end, over every day its re-reads wrote |
+| A save happens **between chunks**, never inside one | A chunk is a block range, so a write never splits a block in the first place. The chain saves once it holds `CHUNK_SIZE_TARGET` log rows (100,000 by default, counted across all its contracts), and once more when the read ends |
+| A daily read stops at the **lower of head minus three times the measured finality margin and the chain's finalized block**. On Celo the margin is 5,790 blocks, about 97 minutes, and the finalized block is the lowest `eth_getBlockByNumber("finalized")` answer among the chain's rpc urls, read once per chain per run. No url answering refuses the chain's read (`Finalized block unavailable`). A run with an explicit `--to` never reads the tag | Only blocks the chain itself calls final are saved, because a stored row is never rewritten and a reorganised block would keep its first block facts. The run is daily, so a delay of an hour and a half costs nothing, and the finalized tag is the chain's own guarantee rather than our sample of it. The measurement behind the margin is in `src/config.ts` |
+| Each daily run **re-reads the previous UTC day from the chain's second source** (Celo: its public RPC nodes) and inserts only what is missing. The day is the one before the run started, fixed before the capture, and a log counts as stored only when its transaction is stored too, so a save that failed between `RawLogs` and `Transactions` is filled in by the next attempt. If the rpc urls' highest head is below the capture's end the re-scan fails rather than reading a shorter range. For each sub-range, only a successful response from a url whose reported head reaches that sub-range's last block counts; if no caught-up url answers, the re-scan fails. Before saving missing logs, it checks that every log has a writable transaction row at the same block; a missing or mismatched row fails the re-scan before the save. It runs after the chain's capture and saves with the same save code, whose saved days feed the chain's duplicate check, so the check covers what it writes. Logs it finds are inserted, logged and alerted (`RESCAN_FOUND_MISSING`) before complete coverage is written, and do not fail the run. If a coverage insert fails after the save, the finding remains logged, the alert has already been attempted, incomplete coverage is recorded for any grain without a complete row, and the run fails (`RESCAN_FAILED`) | Any single source can return fewer events than exist, with no error, and a log HyperSync leaves out of a non-empty answer is otherwise never looked for again. The insert-only save makes the second read safe: anything already stored is skipped. Only the missing logs are hydrated, because a whole Celo day is about 56,000 RPC calls, and its range never goes above what this run's own capture read. It is skipped, with a warning and no unit, when the capture left a failed, incomplete or refused unit, and in `backfill`, `repair` and any run with `--from` or `--to` |
 | A chunk that returns nothing is a **negative to confirm**, not a result | An identical repeated log query on these endpoints returned zero seven times in ten one day and three times in ten the day before, with no errors raised |
 | A short collection is a **failure**, not an empty one | HyperSync announces truncation through `nextBlock`. A caller that ignores it reads truncation as absence |
 
 Two more rules the write path enforces, both silent when broken. **Every hex identifier is
 lowercased at the point a reader's output enters the pipeline**, because two spellings of one
 transaction hash are two different merge keys, so the same log lands twice under keys a
-uniqueness test on the key cannot flag. And **a matched row is rewritten whole**, including its
-block number, block hash, block timestamp and the run that wrote it, because a reorganisation
-changes which block a log lives in and a row keeping its old block facts is self consistent, sits
-in the wrong partition, and passes every test.
+uniqueness test on the key cannot flag. And **a stored row is never rewritten**, so it keeps the
+values and the run that first wrote it. The cost of that is stated rather than hidden: a
+reorganisation that moved an already stored log to another block leaves the stored row with its
+first block number, block hash and block timestamp. Every capture stays behind its chain's
+finality margin, which makes that rare, but the reader can still report a range as
+`rollback_eligible`, and the re-read of such a range no longer corrects what was stored. When it
+happens the save logs `REORG SUSPECTED` and records the count on the capture's coverage row, and
+the row is left as stored.
 
 And one thing that is new rather than fixed: **the contracts keep their own ledgers, and now we
 ask them.** `getClaimerCount(day)` and `getClaimAmount(day)` on the UBIScheme, and `stats()` on
@@ -234,10 +241,15 @@ what is missing and claims no coverage, so an empty result over it can be read c
 | `coverage` reports a contract with no capture at all | `backfill --chains=.. --addresses=0x.. --from=N --to=N`, because no range has ever been read for it |
 | `verify` reports days as `missing` | `repair`, then `verify --days=...` |
 | `verify` reports days as `duplicated` | `dedup --dry-run`, then `dedup` |
+| A `DUPLICATE_KEYS` alert, run exits nonzero | `dedup --dry-run`, then `dedup`. The check only looks at the days a save wrote plus a day either side, so once later runs move past the duplicated day it stops alerting while the duplicate is still there |
+| `DUPLICATE_CHECK_FAILED` | The check's query failed, for example on permissions or the cost ceiling, and the run failed rather than pass unchecked. Fix the cause and run again |
 | `verify` reports days as `amount_unreadable` | A value in `log_data` exceeded what the decoder can represent. It is reported rather than summed as a zero |
 | A run exits 1 with skipped chunks | The coverage row already holds the exact ranges. `repair` is the route; `backfill --from --to` is the manual one |
 | A range looks empty and you do not believe it | `calibrate --from --to`, which repeats the identical query against every source |
-| `REORG SUSPECTED` in the log | The row has already been rewritten whole, including its block facts and provenance, and the coverage row records it. Nothing manual is needed |
+| `Finalized block unavailable for CELO` in a failed unit | No rpc url gave a usable answer to `eth_getBlockByNumber("finalized")`, so the chain was not read and nothing was written or claimed. An answer is unusable when the call fails, returns null, returns block 0 or an empty number, or is stale: more than `FINALIZED_MAX_LAG_SECONDS` behind the chain head (default 43,200, 12 hours; 43,200 blocks on Celo), because the lowest answer wins and one node stuck in the past would otherwise end every range before it starts. It is temporary: run the day again. If it repeats, check the three Celo rpc urls in `src/config.ts`; the error text names each url and what it returned or how far behind it was. `Chain tip unavailable for CELO` in the same place means the head could not be read first, so the finalized answers could not be judged |
+| `REORG SUSPECTED` in the log | A key already stored now sits in a different block on chain. The save is insert-only, so the stored row kept the block facts it was first written with, and the coverage row records the count (`REORG_SUSPECTED`). Check the block on chain before trusting those rows' block number, hash and timestamp |
+| `RESCAN_FOUND_MISSING` in the log, and a Slack alert "Re-scan found N missing log(s)" | The previous-day re-scan found logs the first read had left out and inserted them under a capture id of the form `<run>:rescan:<chain>:<from>-<to>`. The run is not failed. Run `verify --days=...` for the day named in the alert, and look at the re-scan row in `IngestionCoverage` (`contract_address` empty, `source_kind` `rpc`), whose `error_message` gives the counts |
+| `RESCAN_FAILED` in a failed unit | The re-scan could not finish cleanly. A missing or mismatched writable transaction row stops it before save and records incomplete coverage. If a coverage insert fails after missing logs are committed, `RESCAN_FOUND_MISSING` has already been logged and its Slack alert attempted; incomplete coverage is recorded for each grain without a complete row. The run exits 1. Fix the cause named in the error text (the Celo rpc urls in `src/config.ts` are the usual one). The day is **not re-scanned again automatically**: the next run re-scans its own yesterday only |
 
 ---
 
@@ -252,6 +264,11 @@ what is missing and claims no coverage, so an empty result over it can be read c
 `IngestionCoverage` exists because an absence of rows is not an absence of events. A block range
 with no coverage row **was never scanned**, and any model that reads its emptiness as a
 measurement is wrong.
+
+A contract's `Transactions` coverage row counts the transactions that contract's logs point at, and
+what the save did with them. A transaction several contracts' logs point at is stored once in
+`Transactions` and counted on the row of every contract that pointed at it, in `rows_merged` and
+`rows_inserted`.
 
 `IngestionStatus` is no longer written. It recorded one row per contract per run and nothing ever
 read it, so it could not answer the resume question and did not answer any other. Its existing
@@ -276,6 +293,9 @@ successful production canary.
 - **No historical backfill has been run, and nothing has been run against production.** The
   pipeline has been exercised over small ranges on XDC and Ethereum against a sandbox dataset.
   The full history is a separate, larger piece of work with its own cost and access decisions.
+- **XDC and Ethereum also publish the finalized tag**, so their daily reads now need one of their
+  rpc urls to answer it, or the chain's read is refused (`Finalized block unavailable`). That was
+  not run for either chain; only Celo is in the trial.
 - **Ethereum has no index.** `eth.hypersync.xyz` does not resolve (nor does `fuse.hypersync.xyz`,
   for the dropped Fuse chain), so Ethereum is enumerated over JSON-RPC, which costs two calls per
   transaction and one per block on top of the log query. Hydration rotates across the available
@@ -289,9 +309,51 @@ successful production canary.
   is resolved from the reference seed's block ranges rather than by reading the proxy slot at
   each row's own block, which would be one archive call per log. A block the seed does not cover
   yields `unresolved` with a null era index, which is a real answer and is not era 1.
+- **Rows first written by a capture that later failed keep that capture's id and grade C.** The
+  save never rewrites a stored row, so when the next run re-reads the range cleanly it skips those
+  rows, and the final grade is written only onto the rows the clean capture itself inserted. This
+  under-claims, which is the safe direction. The coverage ledger records the clean capture over
+  the same range; read the grade from there when it matters.
+- **A stored row is not corrected by a re-read.** That covers the reorganisation case above, and
+  there is no mode for correcting stored rows. Doing it by hand is more than a delete: deleting a
+  block range removes every contract's rows in that range on that chain, and leaves the coverage
+  ledger saying the range is covered, so no `daily` run or `repair` reads it again. Every affected
+  contract then needs an explicit `backfill --chains=.. --addresses=0x.. --from=N --to=N` over the
+  range, and `verify`, or a row count against the chain, to confirm the rows came back.
+- **A shared transaction carries the capture_id of the lowest contract address that pointed at
+  it.** `Transactions` has no contract column and stores one row per transaction, so when logs from
+  several contracts point at one transaction the stored row names the capture of the contract with
+  the lowest address, because the chain's save keeps the first row offered and contracts are offered
+  in address order. The other contracts' Transactions coverage rows still count it.
+- **A save is bounded by chunks, not by rows.** The chain saves only between chunks, so one save
+  holds at least one whole chunk however many rows it carries (a Celo chunk is 20,000 blocks), and
+  `CHUNK_SIZE_TARGET` is a threshold rather than a ceiling. The save builds its upload as one
+  string, so a single chunk of very roughly 700,000 or more log rows would exceed the process's
+  string limit (an estimate, not measured; the busiest recorded Celo day was 252,000 logs). For an
+  unusually dense backfill range, lower `CELO_CHUNK_BLOCKS`.
+- **The re-scan is a second look, not proof, and it runs on Celo only.** forno, one of Celo's three rpc urls, has been
+  measured returning false zeros on 20 to 90 percent of `eth_getLogs` calls with no error, so a day every url answers short
+  passes as "nothing missing" and the re-scan can miss what HyperSync missed. Its range ends at the lowest block this run's
+  own capture reached, which sits about 97 minutes behind the head, so run the daily job after about 01:40 UTC (the
+  trial runs between 02:00 and 11:00 UTC) or the last minutes of yesterday are not re-scanned that day; when that
+  happens a warning and the re-scan's ledger row name the block where it stopped. The day's blocks are found by binary
+  search up to the highest head any url reports, so one url lagging behind cannot shorten the day; it is named in a
+  warning, and its log response is ignored for any sub-range ending above its reported head. If no caught-up url answers
+  that sub-range, the re-scan fails instead of recording it as covered. Every missing log is hydrated with about three
+  RPC calls, with no cap, so a day the first read got badly wrong makes a long re-scan. Its count of stored logs that no url returned includes other contracts'
+  logs when a run is limited with `--addresses`. XDC, Fuse and Ethereum have no re-scan source configured
+  (`readers.rescanSource` is `null`).
 - **A reverted transaction is absent by construction.** It emits no logs, so a log filter can
   never reach it. Absence from `Transactions` means "produced no captured log", never "did not
   happen".
+- **The duplicate check sees the days a save wrote plus a day either side, and no further.** A
+  second copy of a key stored further away is not looked for at the end of a save. The
+  full-history check, `verifyMergeKeyUniqueness`, is run by hand after a migration or a large
+  backfill. The tables are partitioned by month, so the check reads every month a run wrote into:
+  one or two for a daily run, and for a backfill one statement per run of days, which a single
+  run covering several years of one chain could push past the 10 GiB per-job ceiling. The check
+  would then be refused and the run would fail with `DUPLICATE_CHECK_FAILED`; split such a
+  backfill into shorter runs.
 - **Empty-chunk confirmation is expensive on sparse ranges.** Each empty chunk costs one
   JSON-RPC query per endpoint per sub-range. `CONFIRM_EMPTY_CHUNKS=false` turns it off, and
   turning it off is how a false zero becomes a permanent gap.

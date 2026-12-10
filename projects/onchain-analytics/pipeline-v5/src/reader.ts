@@ -81,15 +81,54 @@ export async function getChainTip(network: NetworkConfig): Promise<number | null
   return Math.min(...heads);
 }
 
+/**
+ * The finalized block the chain's own RPC urls report, for a chain that publishes the tag.
+ *
+ * EVERY URL IS ASKED, and the LOWEST answer is taken, for the same reason the head is the minimum
+ * above: the block every endpoint agrees is final is the only one that can be relied on, and the
+ * urls do not report the same block at the same moment. A url that fails, returns null for the tag
+ * or returns something that is not a block number is no answer, and its error is kept. So is a
+ * block number of zero or below, and a block more than FINALIZED_MAX_LAG_SECONDS behind `head`
+ * (in blocks, by the chain's blocksPerDay): the lowest answer wins, so one node stuck in the past
+ * would otherwise end every range before it starts. When no url answers, `block` is null and the
+ * caller refuses to read, because a bound that cannot be known is not a bound.
+ */
+export async function getFinalizedBlock(
+  network: NetworkConfig,
+  head: number
+): Promise<{ block: number | null; errors: string[] }> {
+  const answers: number[] = [];
+  const errors: string[] = [];
+  const maxLag = Math.round(CONFIG.FINALIZED_MAX_LAG_SECONDS * network.blocksPerDay / 86_400);
+  for (const url of network.readers.rpcUrls) {
+    const host = new URL(url).host;
+    const r = await callRotating([url], 0, "eth_getBlockByNumber", ["finalized", false]);
+    errors.push(...r.errors);
+    if (r.ok) {
+      let n = Number.NaN;
+      try { n = Number(BigInt(String(r.result?.number))); } catch { /* counted as unusable below */ }
+      if (!Number.isFinite(n) || n <= 0) {
+        errors.push(`${host}: unusable finalized block ${JSON.stringify(r.result).slice(0, 100)}`);
+      } else if (head - n > maxLag) {
+        errors.push(`${host}: finalized block ${n} is ${head - n} blocks behind head ${head}, more than the ${maxLag} allowed`);
+      } else {
+        answers.push(n);
+      }
+    }
+    await sleep(CONFIG.RPC_PAUSE_MS);
+  }
+  return { block: answers.length === 0 ? null : Math.min(...answers), errors };
+}
+
 /** One endpoint's answer for one window, with errors counted separately from results. */
-interface EndpointAnswer {
+export interface EndpointAnswer {
   url: string;
   ok: boolean;
   logs: any[];
   error: string | null;
 }
 
-async function getLogsFrom(
+export async function getLogsFrom(
   url: string,
   addresses: string[],
   from: number,
@@ -125,7 +164,7 @@ const logIdentity = (l: any): string =>
  * transactions, and one has been measured returning the transaction while returning null for its
  * receipt. A helper that falls through only on exceptions records that null as an absence.
  */
-async function callRotating(
+export async function callRotating(
   urls: string[],
   startAt: number,
   method: string,
@@ -144,6 +183,60 @@ async function callRotating(
     await sleep(rateLimited ? CONFIG.RPC_PAUSE_MS * 8 : CONFIG.RPC_PAUSE_MS);
   }
   return { ok: false, result: null, url: null, errors };
+}
+
+/**
+ * The blocks and transactions a set of raw `eth_getLogs` entries point at, read over `urls` in
+ * rotation: one block lookup per distinct block, then a transaction and a receipt per distinct
+ * transaction. All or nothing: one block or transaction no url could return fails the whole set,
+ * because half a set cannot be written (see the caller in `rpcFetchRange`).
+ *
+ * Extracted from `rpcFetchRange` unchanged so the previous-day re-scan hydrates the logs it inserts
+ * with the same code, and only the logs it inserts.
+ */
+export async function hydrateLogs(
+  urls: string[],
+  logs: any[]
+): Promise<{ ok: true; blocks: any[]; transactions: any[] } | { ok: false; reason: string }> {
+  const blockNumbers = [...new Set(logs.map((l) => Number(l.blockNumber)))];
+  const txHashes = [...new Set(logs.map((l) => String(l.transactionHash).toLowerCase()))];
+
+  const blocks: any[] = [];
+  let call = 0;
+
+  for (const bn of blockNumbers) {
+    const r = await callRotating(urls, call++, "eth_getBlockByNumber", [hexBlock(bn), false]);
+    if (!r.ok) return { ok: false, reason: `block ${bn}: ${r.errors.join(" | ")}` };
+    blocks.push({ number: Number(r.result.number), hash: r.result.hash, timestamp: Number(r.result.timestamp) });
+  }
+
+  const transactions: any[] = [];
+  for (const h of txHashes) {
+    const tx = await callRotating(urls, call++, "eth_getTransactionByHash", [h]);
+    const rc = await callRotating(urls, call++, "eth_getTransactionReceipt", [h]);
+    if (!tx.ok || !rc.ok) {
+      return { ok: false, reason: `tx ${h}: ${[...tx.errors, ...rc.errors].join(" | ")}` };
+    }
+    transactions.push({
+      hash: tx.result.hash,
+      blockNumber: Number(tx.result.blockNumber),
+      blockHash: tx.result.blockHash,
+      transactionIndex: Number(tx.result.transactionIndex),
+      from: tx.result.from,
+      to: tx.result.to,
+      value: BigInt(tx.result.value ?? "0x0").toString(),
+      nonce: BigInt(tx.result.nonce ?? "0x0").toString(),
+      gas: BigInt(tx.result.gas ?? "0x0").toString(),
+      input: tx.result.input,
+      kind: tx.result.type === undefined || tx.result.type === null ? null : Number(tx.result.type),
+      status: rc.result.status === undefined || rc.result.status === null ? null : Number(rc.result.status),
+      gasUsed: BigInt(rc.result.gasUsed ?? "0x0").toString(),
+      effectiveGasPrice: rc.result.effectiveGasPrice ? BigInt(rc.result.effectiveGasPrice).toString() : null,
+      contractAddress: rc.result.contractAddress ?? null,
+    });
+  }
+
+  return { ok: true, blocks, transactions };
 }
 
 /**
@@ -279,48 +372,11 @@ export async function rpcFetchRange(
     }
 
     const logs = [...byId.values()];
-    const blockNumbers = [...new Set(logs.map((l) => Number(l.blockNumber)))];
-    const txHashes = [...new Set(logs.map((l) => String(l.transactionHash).toLowerCase()))];
 
-    const hydrationUrls = good.map((a) => a.url);
-    const blocks: any[] = [];
-    let hydrationFailed: string | null = null;
-    let call = 0;
-
-    for (const bn of blockNumbers) {
-      const r = await callRotating(hydrationUrls, call++, "eth_getBlockByNumber", [hexBlock(bn), false]);
-      if (!r.ok) { hydrationFailed = `block ${bn}: ${r.errors.join(" | ")}`; break; }
-      blocks.push({ number: Number(r.result.number), hash: r.result.hash, timestamp: Number(r.result.timestamp) });
-    }
-
-    const transactions: any[] = [];
-    if (!hydrationFailed) {
-      for (const h of txHashes) {
-        const tx = await callRotating(hydrationUrls, call++, "eth_getTransactionByHash", [h]);
-        const rc = await callRotating(hydrationUrls, call++, "eth_getTransactionReceipt", [h]);
-        if (!tx.ok || !rc.ok) {
-          hydrationFailed = `tx ${h}: ${[...tx.errors, ...rc.errors].join(" | ")}`;
-          break;
-        }
-        transactions.push({
-          hash: tx.result.hash,
-          blockNumber: Number(tx.result.blockNumber),
-          blockHash: tx.result.blockHash,
-          transactionIndex: Number(tx.result.transactionIndex),
-          from: tx.result.from,
-          to: tx.result.to,
-          value: BigInt(tx.result.value ?? "0x0").toString(),
-          nonce: BigInt(tx.result.nonce ?? "0x0").toString(),
-          gas: BigInt(tx.result.gas ?? "0x0").toString(),
-          input: tx.result.input,
-          kind: tx.result.type === undefined || tx.result.type === null ? null : Number(tx.result.type),
-          status: rc.result.status === undefined || rc.result.status === null ? null : Number(rc.result.status),
-          gasUsed: BigInt(rc.result.gasUsed ?? "0x0").toString(),
-          effectiveGasPrice: rc.result.effectiveGasPrice ? BigInt(rc.result.effectiveGasPrice).toString() : null,
-          contractAddress: rc.result.contractAddress ?? null,
-        });
-      }
-    }
+    const hydrated = await hydrateLogs(good.map((a) => a.url), logs);
+    const hydrationFailed = hydrated.ok ? null : hydrated.reason;
+    const blocks = hydrated.ok ? hydrated.blocks : [];
+    const transactions = hydrated.ok ? hydrated.transactions : [];
 
     if (hydrationFailed) {
       // A chunk whose logs were read but whose blocks or transactions could not be is INCOMPLETE,

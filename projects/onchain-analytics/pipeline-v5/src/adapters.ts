@@ -40,7 +40,7 @@ export interface BigQueryClientLike {
   query(request: {
     query: string;
     params?: Record<string, unknown>;
-    types?: Record<string, string>;
+    types?: Record<string, string | string[]>;
     projectId?: string;
     /** The per-job cost ceiling. A string because the REST field is an int64. */
     maximumBytesBilled?: string;

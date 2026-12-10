@@ -6,10 +6,11 @@
  *        `adapters.ts` and acquired in `stageAndMerge`. A second writer on the host is excluded;
  *        a refused writer throws, is recorded `incomplete`, and exits nonzero.
  *   R-XPART A guarded MERGE whose literal window does not cover an existing row inserts a second
- *        row under the same key. CLOSED WITHIN A BOUND by the padded whole-month window in
- *        `src/window.ts`, plus `verifyMergeKeyUniqueness` so that the residue beyond the bound is
- *        reported rather than silent. The bound is 31 to 62 days and is stated everywhere it
- *        matters, including beside the MERGE itself.
+ *        row under the same key. CLOSED WITHIN A BOUND by the padded window in `src/window.ts`,
+ *        plus `verifyMergeKeyUniqueness` so that the residue beyond the bound is reported rather
+ *        than silent. Since the save became insert-only the window is the days written plus one
+ *        day either side, so the bound is 1 to 2 days (it was 31 to 62 with month padding), and it
+ *        is stated everywhere it matters, including beside the MERGE itself.
  *
  * SIMULATOR-BACKED, AND HERE IS THE RECEIPT EACH ONE ENCODES.
  *
@@ -163,21 +164,23 @@ describe("R-XPART: a guarded MERGE misses the same key in a non-incoming month",
    * R-XPART closes as a BOUNDED fix plus a detector, and this test asserts both halves, because
    * either one alone would be a misleading pass.
    *
-   * WHAT THE PADDED WINDOW CLOSES. `windowForRows` truncates the incoming rows' span to whole
-   * months and pads one month each side, so an existing row displaced back as far as the start
-   * of the month before the source's own month is still a match candidate and is UPDATED. The
-   * reachable displacement is therefore 31 to 62 days depending where in its month the source
-   * sits, and the arithmetic is worth doing once rather than trusting the range: the source here
-   * is 2026-08-05, so the window opens at 2026-07-01, which is 4 days back through August plus
-   * the 31 of July -- 35 days. 30 is inside it and crosses a month boundary, which is the case
-   * the padding exists for.
+   * WHAT THE PADDED WINDOW CLOSES. `windowForRows` truncates the incoming rows' span to whole UTC
+   * days and pads one day each side, so an existing row displaced back as far as the start of the
+   * day before the source's own day is still a match candidate and is SKIPPED, because the save is
+   * insert-only. The reachable displacement is therefore 1 to 2 days depending on the time of day,
+   * and the arithmetic is worth doing once rather than trusting the range: the source here is
+   * 2026-08-05 00:00, so the window opens at 2026-08-04 00:00 -- exactly 1 day. A 1-day
+   * displacement sits on that edge, inside it, and crosses a day boundary, which is the case the
+   * padding exists for.
    *
-   * WHAT IT DOES NOT CLOSE, MEASURED RATHER THAN ASSUMED. A row displaced 95 days is outside the
-   * padding and still duplicates. That residue is accepted deliberately: the general fix is a
-   * key directory recording where each key already lives, and it is deferred because nothing in
-   * this deployment writes outside a recent window. A re-read that moves a timestamp by more
-   * than the bound is a CORRECTION rather than a reorganisation, and a correction states its own
-   * window through `windowForSpan`.
+   * WHAT IT DOES NOT CLOSE. A row displaced 30 days is outside the padding and duplicates. With
+   * the month padding this replaced, 30 days was inside the bound and 95 duplicated; the narrower
+   * window is the rule agreed for the daily save, because a saved range sits behind the chain's
+   * finality margin and a reorganisation moves a log by seconds, not days. That residue is
+   * accepted deliberately: the general fix is a key directory recording where each key already
+   * lives, and it is deferred because nothing in this deployment writes outside a recent window.
+   * A re-read that moves a timestamp by more than the bound is a CORRECTION rather than a
+   * reorganisation, and a correction states its own window through `windowForSpan`.
    *
    * WHY THE SECOND HALF IS STILL A PASS AND NOT A FAILURE. What made every duplicate incident in
    * this project expensive was not the duplicate, it was the SILENCE: the rows were wrong and
@@ -191,14 +194,14 @@ describe("R-XPART: a guarded MERGE misses the same key in a non-incoming month",
    * which asserted the unbounded property. That test could not pass under the fix the plan
    * specifies and records as accepted at 31 to 62 days; it asserted the deferred key directory.
    */
-  it("bounds a distant-month re-merge to the padding, and detects the duplicate beyond it", async () => {
-    await mergeDisplacedBy(30, "xpart-inbound");
+  it("bounds a re-merge to the one-day padding, and detects the duplicate beyond it", async () => {
+    await mergeDisplacedBy(1, "xpart-inbound");
 
     expect(
       sim.rowsOf(RAW_LOGS_TABLE).length,
-      `A 30-day displacement from 2026-08-05 reaches 2026-07-06, which is inside the window the ` +
-      `padding opens at 2026-07-01, so the existing row is a match candidate and the MERGE ` +
-      `updates it rather than inserting beside it.`
+      `A 1-day displacement from 2026-08-05 00:00 reaches 2026-08-04 00:00, which is where the ` +
+      `padding opens the window, so the existing row is a match candidate and the insert-only ` +
+      `MERGE skips the incoming copy rather than inserting beside it.`
     ).toBe(1);
     expect(sim.distinctKeys(RAW_LOGS_TABLE, KEY).size).toBe(1);
 
@@ -207,13 +210,13 @@ describe("R-XPART: a guarded MERGE misses the same key in a non-incoming month",
     expect(inBound.report.phantomRows).toBe(0);
 
     // Beyond the bound the duplicate is real. The closure condition is that it is REPORTED.
-    await mergeDisplacedBy(95, "xpart-outofbound");
+    await mergeDisplacedBy(30, "xpart-outofbound");
 
     const stored = sim.rowsOf(RAW_LOGS_TABLE).length;
     const distinct = sim.distinctKeys(RAW_LOGS_TABLE, KEY).size;
     expect(
       stored - distinct,
-      `95 days is outside the 31-to-62-day padding bound, so this duplicates. That is the ` +
+      `30 days is outside the 1-to-2-day padding bound, so this duplicates. That is the ` +
       `accepted residue, not a regression.`
     ).toBe(1);
 
@@ -229,13 +232,13 @@ describe("R-XPART: a guarded MERGE misses the same key in a non-incoming month",
     expect(outOfBound.report.distinctKeys).toBe(distinct);
   });
 
-  it("DISCRIMINATION: the same merge inside the window updates instead of inserting", async () => {
+  it("DISCRIMINATION: the same merge inside the window skips instead of inserting", async () => {
     const key = { txHash: hash32("xpart-2"), logIndex: 0, chainId: XDC_CHAIN_ID };
     sim.defineTable(RAW_LOGS_TABLE, RAW_LOGS_COLUMNS, [
-      rawLogRow({ ...key, blockNumber: 105_100_000, blockTimestamp: "2026-08-02T00:00:00.000Z" }),
+      rawLogRow({ ...key, blockNumber: 105_100_000, blockTimestamp: "2026-08-04T12:00:00.000Z", runId: "run-stored" }),
     ]);
     const incoming = [
-      rawLogRow({ ...key, blockNumber: 105_100_000, blockTimestamp: "2026-08-05T00:00:00.000Z" }),
+      rawLogRow({ ...key, blockNumber: 105_100_000, blockTimestamp: "2026-08-05T00:00:00.000Z", runId: "run-xpart-control" }),
     ];
     await stageAndMerge(
       RAW_LOGS_TABLE, incoming, RAW_LOGS_SCHEMA, "run-xpart-control", windowForRows(incoming, 1)!
@@ -243,6 +246,8 @@ describe("R-XPART: a guarded MERGE misses the same key in a non-incoming month",
 
     expect(sim.rowsOf(RAW_LOGS_TABLE).length).toBe(1);
     expect(sim.distinctKeys(RAW_LOGS_TABLE, KEY).size).toBe(1);
+    expect(sim.rowsOf(RAW_LOGS_TABLE)[0].ingestion_run_id, "insert-only: the stored row is left as it was")
+      .toBe("run-stored");
 
     // And the detector agrees with the row count. A detector that reported a phantom here would
     // be a machine for false alarms, which is as useless as one that reports nothing.

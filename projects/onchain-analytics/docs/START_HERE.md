@@ -135,8 +135,11 @@ reference seed, [`gd_dbt/seeds/event_surface.csv`](../gd_dbt/seeds/event_surface
 
 - The pipeline never drops or truncates raw tables. Its writer identity is designed to have no
   permission to delete tables in the raw dataset.
-- Reading the same log twice updates its single row instead of adding a second one. A matched
-  row is rewritten whole, so its block facts stay correct after a chain reorganisation.
+- Reading the same log twice leaves its single row as it was instead of adding a second one. The
+  save is insert-only: a row already stored is skipped and never overwritten. Captures stay behind
+  each chain's finality margin, which makes a reorganisation of saved rows rare; if one happens,
+  the save logs `REORG SUSPECTED` and the stored row keeps the block facts it was first written
+  with.
 - `dedup` is the only mode that removes rows, and it removes only repeated keys.
 - Schema migrations are additive: create-if-absent, or add nullable columns. Existing rows remain,
   and older rows read `NULL` in the new columns.
@@ -227,7 +230,8 @@ suite and by small sandbox runs.
 | - | - |
 | Bounded chunks | Ranges are read in fixed block chunks: 20,000 blocks by default on Celo and XDC, 50,000 on Ethereum. A chunk either completes or is recorded as skipped. The first chunk that fails ends that chain's read: the chunks after it are recorded as skipped and nothing after the failure is written. |
 | Block-boundary writes | Buffers are flushed only between blocks, so a write never contains part of a block. |
-| Stage plus MERGE | Rows load into a temporary table in `BlockchainEvents_Staging`, then merge into the target on its key. Re-running a range leaves one row per key. Each MERGE is limited to a literal time window derived from the rows, padded one month on each side. |
+| Stage plus MERGE | Rows load into a temporary table in `BlockchainEvents_Staging`, then merge into the target on its key, insert-only: a key already stored is skipped, never overwritten. Re-running a range leaves one row per key. Each MERGE is limited to a literal time window derived from the rows: the days they fall in, padded one day on each side. |
+| Duplicate check | After each chain's save, the pipeline counts stored rows against distinct keys in `RawLogs` and `Transactions` over the days written plus one day either side. Any duplicate fails the run and sends its own Slack alert. It reads only those days, never all history. `repair` runs the same check once at the end. |
 | One writer at a time | A file lease blocks a second process on the same host from writing to the same table. A waiting writer gives up after 15 minutes, exits nonzero, and records the range as incomplete. A dead same-host process is detected and its lease reclaimed immediately; otherwise any lease older than the one-hour stale timeout can be reclaimed by age. **Limit:** this is not a cross-machine lock, and the full production workload has not tested the one-hour timeout boundary. |
 | Explicit coverage | Resume points come from `IngestionCoverage`. Gaps, refusals, and unreadable ranges are recorded, never inferred from the data. |
 | Retries and deadlines | Each HyperSync chunk runs in a child process that is killed after 120 seconds. One contract's whole range is abandoned after 90 minutes, and the blocks not attempted are recorded. Every RPC call has a 30-second deadline. BigQuery and HyperSync calls retry up to 5 times with backoff, and requests are paced. |
@@ -400,8 +404,8 @@ pipeline command from an older document unless it matches the usage text at the 
 | RPC (JSON-RPC) | The standard request API of a blockchain node. `eth_getLogs` is its log query. |
 | False zero | An empty answer from an endpoint for a range that actually contains logs, returned without an error. |
 | Raw layer | The `BlockchainEvents` dataset: undecoded chain data plus bookkeeping. Called L0 in code, L1 in older docs. |
-| Merge key | The columns that identify one row, used by `MERGE` to update rather than duplicate. |
-| MERGE | A BigQuery statement that inserts new keys and updates existing ones in one step. |
+| Merge key | The columns that identify one row, used by `MERGE` to skip a row already stored rather than duplicate it. |
+| MERGE | A BigQuery statement that compares incoming rows with stored ones by key. The pipeline's save inserts only the keys not stored yet. |
 | Staging dataset | `BlockchainEvents_Staging`: temporary tables used for each write, separate from production so the writer never needs delete rights there. Unrelated to dbt's `Staging` layer. |
 | Partition filter | A required `WHERE` condition on `block_timestamp` that stops a query from scanning the whole table. |
 | Capture | One reader reading one or more contracts over one block range in one run. |

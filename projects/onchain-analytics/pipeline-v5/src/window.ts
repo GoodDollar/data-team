@@ -19,16 +19,22 @@
  *      catches a file that has run away into production. So the program computes it. This module
  *      is that computation.
  *
- *   3. THE PADDING IS NOT DECORATION AND IT HAS A MEASURED BOUND. A MERGE whose target window
- *      does not cover an already present row inserts a SECOND row under the same merge key. This
- *      is ordinary MERGE semantics rather than a side effect of the guard, and it reproduced on
- *      an unguarded table of the same shape. The case that makes padding necessary is a log that
- *      moves across a month boundary between two ingestions, which is what a reorganisation near
- *      a month end does: unpadded gave 2 rows under one key, padded gave 1.
- *      THE BOUND: one month of padding covers a displacement back to the start of the month
- *      BEFORE the source's own month, which is 31 to 62 days depending where in its month the
- *      source sits. A row displaced 95 days DUPLICATED. A re-read that rewrites a row's timestamp
- *      by more than that is a correction, not a reorganisation, and states its own window.
+ *   3. THE PADDING IS NOT DECORATION AND IT HAS A BOUND. A MERGE whose target window does not
+ *      cover an already present row inserts a SECOND row under the same merge key. This is
+ *      ordinary MERGE semantics rather than a side effect of the guard, and it reproduced on an
+ *      unguarded table of the same shape. The case that makes padding necessary is a log whose
+ *      timestamp moves between two ingestions, which is what a reorganisation does: unpadded, a
+ *      move across the window edge gave 2 rows under one key, padded gave 1.
+ *      THE BOUND, SINCE THE SAVE BECAME INSERT-ONLY: the window is the whole UTC days the rows
+ *      fall in plus ONE DAY each side, the rule agreed for the daily save. A stored row is a match
+ *      candidate when its timestamp is within 1 to 2 days of the incoming row's, depending on the
+ *      time of day. A reorganisation moves a log by seconds, so only a re-read that moved a row by
+ *      more than a day would insert a twin. The month padding this replaced reached 31 to 62
+ *      days, and a row displaced 95 days duplicated even then. A statement that deliberately
+ *      rewrites history states its own window through `windowForSpan`.
+ *      The cost side: the table is partitioned by month, so a day's save reads the one monthly
+ *      partition its rows are in (two at a month edge) instead of three or four. A flush whose
+ *      rows span several months reads each of those months.
  *
  * WHERE THE TIMESTAMPS COME FROM, which is the question the window rule turns on.
  * They come from the rows being written. Every row carries the block timestamp the reader
@@ -51,23 +57,29 @@ function addMonthsUtc(d: Date, months: number): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + months, 1, 0, 0, 0, 0));
 }
 
+/** Start of the UTC day containing `d`, shifted by whole days. Date.UTC normalises month ends. */
+function dayStartUtc(d: Date, days = 0): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + days, 0, 0, 0, 0));
+}
+
 /** `2026-01-01 00:00:00` form, which is what a BigQuery TIMESTAMP literal takes. */
 function sqlTs(d: Date): string {
   return d.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "");
 }
 
+export const DEFAULT_PADDING_DAYS = 1;
 export const DEFAULT_PADDING_MONTHS = 1;
 
 /**
  * The window for a set of rows about to be merged.
  *
- * Truncated to whole months so it lines up with the monthly partitioning, then padded whole
- * months each side. Returns null when there is nothing to write, which the caller must treat as
- * "do not submit a MERGE" rather than "submit one with no window".
+ * The whole UTC days the rows fall in, padded whole days each side: one by default, the rule
+ * agreed for the daily save. Returns null when there is nothing to write, which the caller must
+ * treat as "do not submit a MERGE" rather than "submit one with no window".
  */
 export function windowForRows(
   rows: Record<string, any>[],
-  paddingMonths = DEFAULT_PADDING_MONTHS
+  paddingDays = DEFAULT_PADDING_DAYS
 ): MergeWindow | null {
   if (rows.length === 0) return null;
 
@@ -87,26 +99,74 @@ export function windowForRows(
     if (max === null || t > max) max = t;
   }
 
+  if (!Number.isInteger(paddingDays) || paddingDays < 0) {
+    throw new Error(`L0_9: the window padding must be a whole number of days, got ${paddingDays}`);
+  }
+
   const lo = new Date(min as number);
   const hi = new Date(max as number);
   return {
-    fromTs: sqlTs(addMonthsUtc(startOfMonthUtc(lo), -paddingMonths)),
-    // The upper bound is exclusive, so the month CONTAINING the latest row has to be included
-    // whole: one month past its start, then the padding on top of that.
-    toTs: sqlTs(addMonthsUtc(startOfMonthUtc(hi), 1 + paddingMonths)),
+    fromTs: sqlTs(dayStartUtc(lo, -paddingDays)),
+    // The upper bound is exclusive, so the day CONTAINING the latest row has to be included
+    // whole: one day past its start, then the padding on top of that.
+    toTs: sqlTs(dayStartUtc(hi, 1 + paddingDays)),
     sourceMinTs: sqlTs(lo),
     sourceMaxTs: sqlTs(hi),
-    paddingMonths,
   };
+}
+
+/** The UTC day a row's block_timestamp falls on, as `YYYY-MM-DD`. Throws on a missing or bad value. */
+export function utcDayOf(row: Record<string, any>): string {
+  const t = Date.parse(row.block_timestamp);
+  if (row.block_timestamp === null || row.block_timestamp === undefined || Number.isNaN(t)) {
+    throw new Error(`L0_9: block_timestamp ${row.block_timestamp} cannot be placed on a day`);
+  }
+  return new Date(t).toISOString().slice(0, 10);
+}
+
+/**
+ * One window per run of consecutive days, each padded whole days either side: the scope of the
+ * duplicate check at the end of a save, which is the days written plus a day either side.
+ *
+ * Split at a gap rather than spanning it, because a repair can write a day in 2024 and a day in
+ * 2026, and one window across both would read every month between them. Consecutive days are kept
+ * together, so a daily run or a backfill over a contiguous range is one statement.
+ *
+ * DAYS WHOSE PADDED WINDOWS WOULD OVERLAP OR TOUCH ARE KEPT TOGETHER TOO. Two windows that overlap
+ * count a duplicate in the overlap twice, and two that touch miss a pair whose copies sit either
+ * side of the shared edge, which is exactly a log that moved across midnight. With one day of
+ * padding that means days up to three apart share a window; the days between them are each within
+ * a day of a written day, so the scope is unchanged.
+ */
+export function windowsForDays(days: Iterable<string>, paddingDays = DEFAULT_PADDING_DAYS): MergeWindow[] {
+  const sorted = [...new Set(days)].sort();
+  const dayMs = 86_400_000;
+  const joinWithin = (1 + 2 * paddingDays) * dayMs;
+  const runs: [string, string][] = [];
+  for (const d of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && Date.parse(d + "T00:00:00Z") - Date.parse(last[1] + "T00:00:00Z") <= joinWithin) last[1] = d;
+    else runs.push([d, d]);
+  }
+  return runs.map(([first, last]) => {
+    const lo = new Date(first + "T00:00:00Z");
+    const hi = new Date(last + "T00:00:00Z");
+    return {
+      fromTs: sqlTs(dayStartUtc(lo, -paddingDays)),
+      toTs: sqlTs(dayStartUtc(hi, 1 + paddingDays)),
+      sourceMinTs: sqlTs(lo),
+      sourceMaxTs: sqlTs(dayStartUtc(hi, 1)),
+    };
+  });
 }
 
 /**
  * A window covering an explicit span, for a statement that deliberately rewrites history.
  *
  * The padding bound above covers a reorganisation, which moves a transaction by seconds. It does
- * NOT cover a correction that rewrites a row's timestamp by more than a month, and a rule copied
+ * NOT cover a correction that rewrites a row's timestamp by more than a day, and a rule copied
  * without its failure mode gets applied where it does not hold. Anything doing that names its own
- * range here and says so.
+ * range here and says so. Whole months, padded whole months each side; used by `dedupTable`.
  */
 export function windowForSpan(from: Date, to: Date, paddingMonths = DEFAULT_PADDING_MONTHS): MergeWindow {
   return {
@@ -114,7 +174,6 @@ export function windowForSpan(from: Date, to: Date, paddingMonths = DEFAULT_PADD
     toTs: sqlTs(addMonthsUtc(startOfMonthUtc(to), 1 + paddingMonths)),
     sourceMinTs: sqlTs(from),
     sourceMaxTs: sqlTs(to),
-    paddingMonths,
   };
 }
 
@@ -129,11 +188,17 @@ export function windowPredicate(alias: string, w: MergeWindow): string {
   return `${alias}.block_timestamp >= TIMESTAMP('${w.fromTs}') AND ${alias}.block_timestamp < TIMESTAMP('${w.toTs}')`;
 }
 
-/** How many monthly partitions a window spans. A load or query job may modify at most 4,000. */
+/**
+ * How many monthly partitions a window touches. A load or query job may modify at most 4,000.
+ *
+ * Counted from the month of the lower bound to the month of the last instant BEFORE the exclusive
+ * upper bound, both included. Subtracting the two bounds' months only works when both sit on a
+ * month start; a day window inside one month would count 0.
+ */
 export function partitionsSpanned(w: MergeWindow): number {
   const a = new Date(w.fromTs + "Z");
-  const b = new Date(w.toTs + "Z");
-  return (b.getUTCFullYear() - a.getUTCFullYear()) * 12 + (b.getUTCMonth() - a.getUTCMonth());
+  const b = new Date(Date.parse(w.toTs + "Z") - 1);
+  return (b.getUTCFullYear() - a.getUTCFullYear()) * 12 + (b.getUTCMonth() - a.getUTCMonth()) + 1;
 }
 
 /**
@@ -154,6 +219,5 @@ export function widen(a: MergeWindow | null, b: MergeWindow): MergeWindow {
     toTs: hi(a.toTs, b.toTs),
     sourceMinTs: lo(a.sourceMinTs, b.sourceMinTs),
     sourceMaxTs: hi(a.sourceMaxTs, b.sourceMaxTs),
-    paddingMonths: Math.max(a.paddingMonths, b.paddingMonths),
   };
 }

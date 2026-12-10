@@ -38,9 +38,20 @@ import { dedupTable } from "./bq.js";
 import { targetsFor, releaseScopedNetworks } from "./registry.js";
 import { loadCoverage, openGaps, loadDecodeCoverage } from "./coverage.js";
 import { loadControlPlane } from "./control-plane/index.js";
-import { processTarget } from "./pipeline.js";
+import { processTarget, checkSavedDays } from "./pipeline.js";
 import { reconcileDaily } from "./reconcile.js";
+import type { ReadOnlyResult } from "./outcome.js";
 import type { PipelineOpts } from "./types.js";
+
+/**
+ * What `repair` returns: the outcome, and a summary naming each check that did not come out
+ * clean. The summary is what the run record and the failure alert carry.
+ */
+export interface RepairReport extends ReadOnlyResult {
+  summary: string;
+}
+
+const GAPS_NOT_CLOSED = "repair did not bring every open coverage gap under a clean capture";
 
 /** Collapse repeated keys on both L0 tables, for every selected chain. */
 export async function runDedup(opts: PipelineOpts): Promise<boolean> {
@@ -144,8 +155,56 @@ export async function reportCoverage(opts: PipelineOpts): Promise<boolean> {
  *
  * The re-check is the point. A repair that reports what it did is a claim; a repair that reads
  * the ledger again afterwards, and reconciles against the contract where one exists, is a result.
+ *
+ * Each check that does not come out clean adds its own line to the summary. A single boolean made
+ * a failed duplicate check read as "gaps not closed" in Slack and in PipelineRuns, while the real
+ * cause stayed only in the logs.
  */
-export async function runRepair(opts: PipelineOpts): Promise<boolean> {
+export async function runRepair(opts: PipelineOpts): Promise<RepairReport> {
+  const problems: string[] = [];
+  try {
+    if (!(await repairGaps(opts))) problems.push(GAPS_NOT_CLOSED);
+  } finally {
+    // The same duplicate check a daily save ends with, over the days the re-reads wrote. In a
+    // `finally` because a re-read can write rows and then fail; checkSavedDays turns its own
+    // failures into outcomes rather than throwing, so it cannot replace an error in flight.
+    for (const outcome of await checkSavedDays()) {
+      log.error(`Repair left duplicate keys, or could not check them: ${outcome.detail}`);
+      problems.push(outcome.detail);
+    }
+  }
+
+  // The external check, where one exists. Two contracts out of 146 publish a usable ledger, so
+  // this cannot be the only route to a re-read, but it is the only evidence in this system that
+  // does not come from the system itself.
+  //
+  // Release-scoped like every other loop in this file. It was not, and that was inert only while
+  // ORACLES held entries for one chain; it stops being inert the moment a second chain is added.
+  for (const oracle of oraclesFor(releaseScopedNetworks(selectedNetworks(opts.chains)))) {
+    if (oracle.kind !== "ubi_daily") continue;
+    const network = networkByChainId(oracle.network.chainId);
+    if (!network) continue;
+    const result = await reconcileDaily(oracle, opts.days);
+    if (!result) continue;
+    if (!result.clean) {
+      const detail =
+        `oracle reconciliation on ${oracle.address} is not clean after repair: ` +
+        `${result.days.filter((d) => d.verdict !== "exact").length} day(s) disagree with the contract`;
+      log.error(detail);
+      problems.push(detail);
+    } else {
+      log.info(`Oracle reconciliation on ${oracle.address} is exact across ${result.interiorDays} interior day(s)`);
+    }
+  }
+
+  // Same exit code as before (a finding exits 1); only the message changes.
+  return problems.length === 0
+    ? { outcome: "clean", summary: "repair found nothing to report" }
+    : { outcome: "finding", summary: problems.join(" | ") };
+}
+
+/** Re-read every open gap through the ordinary capture path. True when every one closed. */
+async function repairGaps(opts: PipelineOpts): Promise<boolean> {
   let allClean = true;
 
   for (const network of releaseScopedNetworks(selectedNetworks(opts.chains))) {
@@ -189,29 +248,6 @@ export async function runRepair(opts: PipelineOpts): Promise<boolean> {
       } else {
         log.info(`${label}: every open gap is now covered by a clean capture`);
       }
-    }
-  }
-
-  // The external check, where one exists. Two contracts out of 146 publish a usable ledger, so
-  // this cannot be the only route to a re-read, but it is the only evidence in this system that
-  // does not come from the system itself.
-  //
-  // Release-scoped like every other loop in this file. It was not, and that was inert only while
-  // ORACLES held entries for one chain; it stops being inert the moment a second chain is added.
-  for (const oracle of oraclesFor(releaseScopedNetworks(selectedNetworks(opts.chains)))) {
-    if (oracle.kind !== "ubi_daily") continue;
-    const network = networkByChainId(oracle.network.chainId);
-    if (!network) continue;
-    const result = await reconcileDaily(oracle, opts.days);
-    if (!result) continue;
-    if (!result.clean) {
-      log.error(
-        `Oracle reconciliation on ${oracle.address} is NOT clean after repair: ` +
-        `${result.days.filter((d) => d.verdict !== "exact").length} day(s) disagree with the contract`
-      );
-      allClean = false;
-    } else {
-      log.info(`Oracle reconciliation on ${oracle.address} is exact across ${result.interiorDays} interior day(s)`);
     }
   }
 

@@ -79,20 +79,27 @@ export const CONFIG = {
   RELEASE_SHA: env("RELEASE_SHA", "") || null,
   PLAN_HASH: env("PLAN_HASH", "") || null,
 
-  /** Rows buffered before a write. Writes are always flushed on a BLOCK boundary regardless. */
-  CHUNK_SIZE_TARGET: envInt("CHUNK_SIZE_TARGET", 50_000),
+  /**
+   * RawLogs rows a chain holds before it saves. The rows are counted per CHAIN, across every
+   * contract in the batched read, and the save happens between chunks, so a save never splits a
+   * block. That makes this a threshold and not a ceiling: a save carries at least one whole chunk,
+   * however many rows it holds, and exceeds the target by up to a chunk's worth. 100,000 puts a
+   * normal Celo day (about 57,000 logs) in one save per table instead of two; the cost is about
+   * 150 MB of rows held in the process (an estimate, not measured).
+   */
+  CHUNK_SIZE_TARGET: envInt("CHUNK_SIZE_TARGET", 100_000),
 
   /**
-   * L0-9. Months of padding each side of the literal MERGE window.
+   * L0-9. Whole UTC days of padding each side of the literal MERGE window.
    *
-   * MEASURED, with its bound. An unpadded source-derived window duplicates the merge key when a
-   * log moves across a month boundary between ingestions, which is what a reorganisation near a
-   * month end does: 2 rows against 1. One month covers a displacement back to the start of the
-   * month BEFORE the source's own month, which is 31 to 62 days depending where in its month the
-   * source sits. A row displaced 95 days duplicated. Raising this is safe and costs partitions
-   * read; lowering it to zero reintroduces the duplicate.
+   * One day, the rule agreed for the daily save: the save is insert-only, and its match looks at
+   * the days the rows fall in plus a day either side. A stored row is a match candidate when its
+   * timestamp is within 1 to 2 days of the incoming row's; window.ts states the bound and why it
+   * holds. An unpadded source-derived window duplicates the merge key when a log moves across the
+   * window edge between ingestions: 2 rows against 1. Raising this widens what a re-read can match
+   * and costs partitions read; lowering it to zero reintroduces the duplicate at a day edge.
    */
-  MERGE_PADDING_MONTHS: envInt("MERGE_PADDING_MONTHS", 1),
+  MERGE_PADDING_DAYS: envInt("MERGE_PADDING_DAYS", 1),
 
   /**
    * The hard ceiling on bytes a single BigQuery job may bill, in bytes. 10 GiB.
@@ -135,6 +142,14 @@ export const CONFIG = {
   HS_RANGE_DEADLINE_MS: envInt("HS_RANGE_DEADLINE_MS", 90 * 60_000),
   /** AbortController deadline on every JSON-RPC call. */
   RPC_TIMEOUT_MS: envInt("RPC_TIMEOUT_MS", 30_000),
+  /**
+   * How far behind the chain head a reported finalized block may be before it is not believed.
+   * The daily read takes the LOWEST finalized answer, so one node reporting a very old block would
+   * pull the end of every range below its start and the run would read nothing without failing.
+   * Converted to blocks with the chain's `blocksPerDay`. 12 hours is far above Celo's normal lag
+   * (1,187 to 1,930 blocks, 20 to 32 minutes) and far below a node that is days behind.
+   */
+  FINALIZED_MAX_LAG_SECONDS: envInt("FINALIZED_MAX_LAG_SECONDS", 43_200),
 
   // B4. Inter-chunk pacing, applied on success as well as on failure. An unpaced wide scan
   // draws sustained 429s, which the client answers by retrying forever.
@@ -195,6 +210,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("XDC_RPC_LOG_RANGE", 1_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "HyperSync answers. Two archive RPC operators agreed on every call in a 1,500 call run, so " +
         "grade A is obtainable here. rpc.xinfin.network and erpc.xinfin.network now answer HTTP 403.",
@@ -205,13 +222,16 @@ export const NETWORKS: Record<string, NetworkConfig> = {
     name: "CELO",
     chainId: 42220,
     finality: {
-      blocks: 1_930,
+      blocks: 5_790,
       publishesFinalizedTag: true,
       source:
         "A2 sampled the finalized tag 33 times over 116 minutes and found it 1,187 to 1,930 blocks " +
-        "behind head at 1.000 second per block, which is about 32 minutes. The UPPER bound is used " +
-        "because an underestimate ingests a block that can still be reorganised while an " +
-        "overestimate only delays it. The previous value here was 64, wrong by a factor of thirty, " +
+        "behind head at 1.000 second per block, which is about 32 minutes. The value used is three " +
+        "times that measured UPPER bound, 5,790 blocks or about 97 minutes, because an " +
+        "underestimate ingests a block that can still be reorganised while an overestimate only " +
+        "delays it, and the daily read has hours to spare. The daily read also stops at the " +
+        "finalized block the chain's rpc urls report when that is lower. The value was 1,930 " +
+        "(the measured bound itself) until Dec 4 and 64 before that, wrong by a factor of thirty, " +
         "and recorded no source.",
     },
     // Roughly 86,400 since the five-second to one-second block time change at block 31,056,500.
@@ -243,6 +263,10 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("CELO_RPC_LOG_RANGE", 5_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // The previous UTC day is re-read from the public rpc urls above after each daily capture
+      // (rescan.ts). They are the only other free source, and forno's false zeros above mean the
+      // re-scan can miss what HyperSync missed: it is a second look, not proof.
+      rescanSource: "rpc",
       notes:
         "HyperSync answers. forno's false-zero rate is a function of RANGE AGE, not width and not " +
         "answer size, and was measured at 30 percent one day and 70 percent the next on the " +
@@ -301,6 +325,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       // window measured was 50,000 blocks returning 9,669 logs in about 2.5 seconds.
       rpcLogResultCap: 20_000,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "No HyperSync index exists. Enumeration is by RPC, and the two operators agreed exactly at " +
         "every workable window tested, 9669/9669, 2666/2666 and 241/241, so their independence " +
@@ -335,6 +361,8 @@ export const NETWORKS: Record<string, NetworkConfig> = {
       rpcLogRange: envInt("ETH_RPC_LOG_RANGE", 50_000),
       rpcLogResultCap: null,
       hasIndependentConfirmingReader: true,
+      // No re-scan designed for this chain yet.
+      rescanSource: null,
       notes:
         "No HyperSync index. Two independent full-range RPC readers agreed exactly. Several " +
         "endpoints on this chain PRUNE THE TRANSACTION INDEX, returning null from both transaction " +

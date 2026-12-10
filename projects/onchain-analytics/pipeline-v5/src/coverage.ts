@@ -92,7 +92,12 @@ export async function loadCoverage(
     { chainId, targetTable, address: contractAddress.toLowerCase() }
   );
 
-  return rows.map((r: any) => ({
+  return rows.map(toInterval);
+}
+
+/** One ledger row as an interval. */
+function toInterval(r: any): CaptureInterval {
+  return {
     fromBlock: Number(r.from_block),
     toBlock: Number(r.to_block),
     status: String(r.status ?? ""),
@@ -100,7 +105,47 @@ export async function loadCoverage(
     captureId: r.capture_id ?? null,
     runId: r.run_id ?? null,
     startedAt: r.started ?? null,
-  }));
+  };
+}
+
+/**
+ * Every capture recorded for EVERY contract on one chain into one target table, grouped by
+ * contract address, in one statement.
+ *
+ * A daily run used to read the ledger once per contract: 53 statements on Celo, each billed the
+ * 10 MB minimum, for rows that all sit in the same partitions. This is the same SELECT with the
+ * address filter dropped and the address added to what it returns, so each contract's group is
+ * exactly what `loadCoverage` returned for it and `computeResumePoint` runs over it unchanged.
+ *
+ * Rows with a NULL contract_address are dropped, as the per-contract query dropped them: a
+ * capability gap, a run refusal and a re-scan row name no contract, so none of them is any
+ * contract's coverage. Keyed by lowercase address. A contract with no row is simply absent, which
+ * the caller reads as "no coverage", the same answer an empty `loadCoverage` gave.
+ */
+export async function loadChainCoverage(
+  chainId: number,
+  targetTable: string
+): Promise<Map<string, CaptureInterval[]>> {
+  const rows = await bqQuery(
+    `SELECT capture_id, run_id, contract_address, from_block, to_block, status, skipped_ranges,
+            FORMAT_TIMESTAMP('%FT%TZ', started_at) AS started
+     FROM ${fullTableName("IngestionCoverage")}
+     WHERE chain_id = @chainId
+       AND target_table = @targetTable
+       AND contract_address IS NOT NULL
+       AND from_block IS NOT NULL AND to_block IS NOT NULL
+     ORDER BY from_block, started_at`,
+    { chainId, targetTable }
+  );
+
+  const byAddress = new Map<string, CaptureInterval[]>();
+  for (const r of rows) {
+    const address = String(r.contract_address).toLowerCase();
+    const group = byAddress.get(address);
+    if (group) group.push(toInterval(r));
+    else byAddress.set(address, [toInterval(r)]);
+  }
+  return byAddress;
 }
 
 /** Merge overlapping and adjacent inclusive intervals. */
