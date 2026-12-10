@@ -77,6 +77,17 @@ export interface UnitOutcome {
   readonly rows: number;
   /** One sentence a human can act on. Required for everything that is not `completed`. */
   readonly detail: string;
+  /**
+   * Which part of the run made this unit, where it says: `coverage_read`, `chain_tip`, `budget`,
+   * `read`, `save`, `duplicate_check`, `rescan`, `counter_check` or `startup`. Null for a unit
+   * that does not name one (a clean unit, or a read-only command's).
+   */
+  readonly step: string | null;
+  /**
+   * What that part was talking to: a reader id, `bigquery`, `rpc:<hosts>` or `oracle:<hosts>`.
+   * Null where it does not say.
+   */
+  readonly source: string | null;
 }
 
 export function unit(
@@ -94,6 +105,8 @@ export function unit(
     fromBlock: fields.fromBlock ?? null,
     toBlock: fields.toBlock ?? null,
     rows: fields.rows ?? 0,
+    step: fields.step ?? null,
+    source: fields.source ?? null,
   };
 }
 

@@ -152,14 +152,17 @@ export async function blockAtOrAfter(network: NetworkConfig, unixSeconds: number
  * `captureEnd` is the highest block this run's own capture reached on every contract (see
  * `rescanPlanFor`). `targets` are every target of the chain in this run, one address list.
  * `runStart` is when the run began: the day re-scanned is the one before it, fixed before the
- * capture so a capture that runs past midnight cannot move it. `rows` is the RawLogs rows the
- * re-scan saved (inserted plus skipped), for the run's total.
+ * capture so a capture that runs past midnight cannot move it. `attempt` is which attempt of the
+ * run this is (1 for a run that is not retried): it is in the capture id, so a second attempt writes
+ * its coverage rows under an id of its own and does not repeat the first one's. `rows` is the RawLogs
+ * rows the re-scan saved (inserted plus skipped), for the run's total.
  */
 export async function rescanPreviousDay(
   network: NetworkConfig,
   targets: CaptureTarget[],
   captureEnd: number,
-  runStart: Date
+  runStart: Date,
+  attempt = 1
 ): Promise<{ units: UnitOutcome[]; rows: number }> {
   const startedAt = nowIso();
   const run = runStart;
@@ -173,7 +176,12 @@ export async function rescanPreviousDay(
       `RESCAN_UNSUPPORTED: ${network.name} names the re-scan source ${JSON.stringify(network.readers.rescanSource)}, ` +
       `and only "rpc" is built`;
     log.error(detail);
-    return { units: [unit("unsupported", RAW_LOGS_TABLE, detail, { chainId: network.chainId })], rows: 0 };
+    return {
+      units: [unit("unsupported", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "rescan", source: `rpc:${hostsOf(network.readers.rpcUrls)}`,
+      })],
+      rows: 0,
+    };
   }
 
   const urls = network.readers.rpcUrls;
@@ -181,6 +189,7 @@ export async function rescanPreviousDay(
   let captureId = "";
   let head: number | null = null;
   let sourceId = `rpc:${hostsOf(urls)}`;
+  let failureSource = sourceId;
   let logsSeen = 0;
   let chunksPlanned = 0;
   let chunksOk = 0;
@@ -191,6 +200,7 @@ export async function rescanPreviousDay(
   const offeredLogs: Record<string, any>[] = [];
   /** The grains whose coverage row was written, so a failure records only the ones still missing. */
   const recorded = new Set<string>();
+  let insertedAnnounced = false;
   const countsNow = (): SaveCounts | null => (writer && captureId ? writer.countsFor(captureId) : null);
   /** The result, with the RawLogs rows saved so far, also when the re-scan failed after a save. */
   const done = (units: UnitOutcome[]) => ({ units, rows: countsNow()?.distinctOffered ?? 0 });
@@ -217,6 +227,37 @@ export async function rescanPreviousDay(
       startedAt, completedAt: nowIso(),
       errorMessage: message.slice(0, 4000),
     }));
+  };
+
+  /**
+   * Say which logs the re-scan inserted, per contract, in the log and in Slack: only the logs the save
+   * actually inserted, because a log the compare called missing can still be skipped by it. Called when
+   * the re-scan finishes, and also when it fails after a save that already inserted logs, so those logs
+   * are never in the table unannounced. The finding is logged before the alert is sent, so a failed
+   * alert cannot replace it. Returns nothing and never throws.
+   */
+  const announceInserted = async (message: string): Promise<void> => {
+    const inserted = countsNow()?.inserted ?? 0;
+    if (inserted === 0 || writer === null || insertedAnnounced) return;
+    insertedAnnounced = true;
+    const insertedKeys = writer.insertedLogKeys();
+    const perContract = new Map<string, number>();
+    for (const row of offeredLogs) {
+      if (!insertedKeys.has(mergeKeyOf(RAW_LOGS_TABLE, row))) continue;
+      const a = String(row.contract_address).toLowerCase();
+      perContract.set(a, (perContract.get(a) ?? 0) + 1);
+    }
+    const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+    log.error(
+      `RESCAN_FOUND_MISSING: ${inserted} log(s) on ${network.name} for ${day} were not stored by the ` +
+      `first read and have been inserted. ${message}`,
+      { captureId, perContract: Object.fromEntries(sorted) },
+    );
+    try {
+      await alertRescanFoundMissing(RUN_ID, network.name, day, sorted, readerFor(network).id);
+    } catch (e: any) {
+      log.error(`Could not send the re-scan alert for ${network.name} on ${day}: ${e.message}`);
+    }
   };
 
   try {
@@ -258,7 +299,7 @@ export async function rescanPreviousDay(
         `block ${to}; only the other urls answer for the blocks above it`
       );
     }
-    captureId = `${RUN_ID}:rescan:${network.chainId}:${from}-${to}`;
+    captureId = `${RUN_ID}:rescan:${attempt}:${network.chainId}:${from}-${to}`;
     log.info(`Re-scan of ${day} on ${network.name}: blocks ${from}..${to} from ${hostsOf(urls)}`, {
       captureId, captureEnd, head,
     });
@@ -332,12 +373,14 @@ export async function rescanPreviousDay(
 
     // ---------------------------------------------------------------------------- compare
     const [window] = windowsForDays([day], CONFIG.MERGE_PADDING_DAYS);
+    failureSource = "bigquery";
     const stored = await storedLogKeys(network.chainId, from, to, window);
     // A log counts as stored only when its transaction is stored too. RawLogs saves before
     // Transactions, so a save that failed between the two leaves logs whose transactions are missing,
     // and a retry that looked at RawLogs alone would never fill them in. Offering such a log again is
     // safe: the insert-only save skips its stored log row and inserts only the transaction.
     const storedTx = await storedTxHashes(network.chainId, from, to, window);
+    failureSource = `rpc:${hostsOf(urls)}`;
     const missing = [...union.entries()]
       .filter(([k, l]) => !stored.has(k) || !storedTx.has(String(l.transactionHash).toLowerCase()))
       .map(([, l]) => l);
@@ -395,8 +438,9 @@ export async function rescanPreviousDay(
           }
         }
         offeredLogs.push(...rows);
-        writer.offer(captureId, rows, txRows);
+        writer.offer(captureId, rows, txRows, t.address);
       }
+      failureSource = "bigquery";
       await writer.save();
     }
 
@@ -422,31 +466,12 @@ export async function rescanPreviousDay(
         log.info(message, { captureId });
       }
     } else {
-      // Per contract, only the logs the save actually inserted: a log the compare called missing can
-      // still be skipped by the save.
-      const insertedKeys = writer!.insertedLogKeys();
-      const perContract = new Map<string, number>();
-      for (const row of offeredLogs) {
-        if (!insertedKeys.has(mergeKeyOf(RAW_LOGS_TABLE, row))) continue;
-        const a = String(row.contract_address).toLowerCase();
-        perContract.set(a, (perContract.get(a) ?? 0) + 1);
-      }
-      const sorted = new Map([...perContract.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
-      log.error(
-        `RESCAN_FOUND_MISSING: ${inserted} log(s) on ${network.name} for ${day} were not stored by the ` +
-        `first read and have been inserted. ${message}`,
-        { captureId, perContract: Object.fromEntries(sorted) },
-      );
-      // The finding is recorded before the alert is sent, so a failed alert cannot replace it.
-      try {
-        await alertRescanFoundMissing(RUN_ID, network.name, day, sorted, readerFor(network).id);
-      } catch (e: any) {
-        log.error(`Could not send the re-scan alert for ${network.name} on ${day}: ${e.message}`);
-      }
+      await announceInserted(message);
     }
 
     // Each grain is marked only once its row is written, so a failure part way records the grain
     // still missing a row and never writes a second, contradicting row for one already written.
+    failureSource = "bigquery";
     for (const row of coverageRows("complete", message)) {
       await recordCoverage(row);
       recorded.add(row.targetTable);
@@ -456,6 +481,7 @@ export async function rescanPreviousDay(
     const where = range ? `${range.from}..${range.to}` : "unknown";
     const detail = `RESCAN_FAILED: ${day} blocks ${where}: ${String(e?.message ?? e)}`;
     log.error(detail);
+    await announceInserted(detail);
     if (range) {
       // The range is known, so say it was looked at and not finished, for every grain whose row is
       // not written yet: rows may already be inserted, and every inserted row needs a coverage row
@@ -472,6 +498,7 @@ export async function rescanPreviousDay(
     }
     return done([unit("failed", RAW_LOGS_TABLE, detail, {
       chainId: network.chainId, fromBlock: range?.from, toBlock: range?.to,
+      step: "rescan", source: failureSource,
     })]);
   }
 }

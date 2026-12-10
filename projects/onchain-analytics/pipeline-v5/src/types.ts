@@ -238,6 +238,41 @@ export interface PipelineOpts {
   maxCaptureBlocks?: number;
   /** Guard. Largest number of contracts one run may attempt. */
   maxCaptures?: number;
+  /**
+   * When the run began, for a run that is one attempt of several. A daily run is tried again after
+   * a temporary failure, and every attempt has to work from the FIRST attempt's start: the day the
+   * re-scan reads and the settle margin of the counter check are both measured from it, and an
+   * attempt that started after midnight would otherwise look at a different day. Left out, a run
+   * takes its own start.
+   */
+  runStart?: Date;
+  /**
+   * Which attempt of a daily run this is, from 1. It goes into the re-scan's capture id, so a second
+   * attempt writes its coverage rows under its own id instead of repeating the first one's. Left
+   * out, 1.
+   */
+  attempt?: number;
+  /**
+   * Retry state for the daily counter check, keyed by chain id and lowercased oracle address.
+   * Days left unreadable stay here so a later read-end cannot move the check past them.
+   */
+  pendingCounterCheckDays?: Map<string, number[]>;
+  /**
+   * Retry state for the daily counter check when the read-end block timestamp lookup fails before
+   * protocol days can be selected, keyed by chain id and lowercased oracle address.
+   */
+  pendingCounterCheckReadEnds?: Map<string, number>;
+  /**
+   * Retry state for the previous-day re-scan, keyed by chain id. A failed re-scan keeps the last
+   * settled capture boundary so a later attempt can retry it even when capture has no new blocks.
+   */
+  pendingRescanCaptureEnds?: Map<number, number>;
+  /**
+   * Set by the retry loop: the run's end-of-run steps that belong to the whole run and not to one
+   * attempt (the freshness check and the reorganisation warning) are left to `finishDailyRun`,
+   * which the loop calls once after the last attempt. Left out, the run does them itself.
+   */
+  deferEndOfRun?: boolean;
 }
 
 export interface PipelineResult {

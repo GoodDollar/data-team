@@ -34,6 +34,41 @@ function envInt(key: string, fallback: number): number {
   return n;
 }
 
+/**
+ * A comma-separated list of positive whole numbers, or null when the text is anything else.
+ * Exported so the rule is testable without starting the process.
+ */
+export function parsePositiveIntList(raw: string): number[] | null {
+  const parts = raw.split(",").map((p) => p.trim());
+  if (parts.some((p) => !/^[1-9][0-9]*$/.test(p))) return null;
+  return parts.map((p) => parseInt(p, 10));
+}
+
+function envPositiveInts(key: string, fallback: string): number[] {
+  const v = env(key, fallback);
+  const list = parsePositiveIntList(v);
+  if (list === null) {
+    console.error(`[FATAL] Env ${key} is not a comma-separated list of positive whole numbers: "${v}"`);
+    process.exit(2);
+  }
+  return list;
+}
+
+/**
+ * The most RUN_DEADLINE_MINUTES may be. The daily workflow's job limit is 350 minutes, and a deadline
+ * above 340 would leave no room for checkout, install and the last attempt's own record inside it.
+ */
+export const RUN_DEADLINE_MAX_MINUTES = 340;
+
+function envRunDeadline(key: string, fallback: number): number {
+  const n = envInt(key, fallback);
+  if (n > RUN_DEADLINE_MAX_MINUTES) {
+    console.error(`[FATAL] Env ${key} is ${n} minutes, and the most allowed is ${RUN_DEADLINE_MAX_MINUTES}: the daily job's own limit is 350.`);
+    process.exit(2);
+  }
+  return n;
+}
+
 // -- Core config --
 
 export const CONFIG = {
@@ -132,6 +167,24 @@ export const CONFIG = {
   BQ_RETRIES: envInt("BQ_RETRIES", 5),
   HYPERSYNC_RETRIES: envInt("HYPERSYNC_RETRIES", 5),
   FRESHNESS_THRESHOLD_HOURS: envInt("FRESHNESS_THRESHOLD_HOURS", 36),
+
+  /**
+   * How long a daily run waits before each retry after a failure that is all temporary, in
+   * minutes. The count of numbers is the count of retries: "15,45" is a first attempt, a wait of 15
+   * minutes, a second attempt, a wait of 45, and a third. Long enough to outlast a free-tier rate
+   * limit window or a node restart (not measured), short enough to stay inside one job.
+   */
+  RUN_RETRY_WAITS_MINUTES: envPositiveInts("RUN_RETRY_WAITS_MINUTES", "15,45"),
+
+  /**
+   * The most a daily run, retries and waits included, may take, in minutes. 330 sits under the
+   * workflow's 350-minute job limit (and GitHub's 360) with room for checkout, install and the final
+   * record. Before each wait the run checks that the time used, the wait, and the longest attempt so
+   * far still fit; if they do not it stops and says so. A value above 340 is refused at load (exit 2).
+   * Only the waits are bounded by this: the last attempt itself is not, so one that runs longer than
+   * the time left is ended by the job's 350-minute limit with no final record or alert.
+   */
+  RUN_DEADLINE_MINUTES: envRunDeadline("RUN_DEADLINE_MINUTES", 330),
 
   /**
    * Hours a protocol day must have ended before a daily run checks it against the contract's own

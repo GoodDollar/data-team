@@ -141,6 +141,8 @@ interface Scenario {
   ledger?: Map<number, LedgerEntry>;
   /** Methods that fail on every url, by method name. */
   failing?: string[];
+  /** One counter day fails during the first synthetic attempt. */
+  failCounterDay?: number;
   /** Overrides for what the primary source reports about its own read. */
   primaryResult?: (from: number, to: number) => Partial<FetchResult>;
   /** What the contract answers for currentDay(), when a lagging state endpoint is simulated. */
@@ -155,6 +157,7 @@ interface Scenario {
 function arrange(s: Scenario = {}) {
   const ledger = s.ledger ?? new Map<number, LedgerEntry>();
   const failing = new Set(s.failing ?? []);
+  let counterAttempt = 1;
   const guard = (method: string): void => {
     if (failing.has(method)) throw new Error(`simulated ${method} outage`);
   };
@@ -184,6 +187,9 @@ function arrange(s: Scenario = {}) {
           return "0x" + word(currentDay);
         }
         const day = Number(BigInt("0x" + data.slice(10)));
+        if (data.startsWith(SEL.getClaimerCount) && counterAttempt === 1 && day === s.failCounterDay) {
+          throw new Error("RPC_TIMEOUT: simulated counter read timeout");
+        }
         const entry = ledger.get(day) ?? { claimers: 0, amountRaw: 0n };
         if (data.startsWith(SEL.getClaimerCount)) return "0x" + word(entry.claimers);
         if (data.startsWith(SEL.getClaimAmount)) return "0x" + word(entry.amountRaw);
@@ -223,7 +229,7 @@ function arrange(s: Scenario = {}) {
     } as FetchResult;
   });
 
-  return { recorder, ledger, currentDay };
+  return { recorder, ledger, currentDay, setCounterAttempt: (attempt: number) => { counterAttempt = attempt; } };
 }
 
 type Recorder = ReturnType<typeof arrange>["recorder"];
@@ -454,7 +460,45 @@ describe("a daily run ends with the contract counter check", () => {
     expect(captureExitCodeFor(result.summary)).toBe(1);
   });
 
-  it("5e. a daily counter check refuses mismatched configured and contract period origins", async () => {
+  it("5e. a retry checks earlier selected days after the read end crosses protocol noon", async () => {
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger, setCounterAttempt } = arrange({ failCounterDay: D - 3 });
+    for (const day of [D - 3, D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+    const pending = new Map<string, number[]>();
+    const summaryAt = (toBlock: number) => {
+      const summary = new RunSummary();
+      summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+        chainId: CELO_CHAIN_ID, address: UBI, fromBlock: FIRST, toBlock,
+      }));
+      return summary;
+    };
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const runStartedAt = new Date(RUN_AT);
+
+    const first = await checkCountersAfterDaily(
+      [NETWORKS.CELO], summaryAt(FIRST + 43_199), runStartedAt, pending,
+    );
+    expect(first).toHaveLength(1);
+    expect(first[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:"), first[0].detail).toBe(true);
+    expect(claimerDaysAsked(recorder)).toEqual([D - 3, D - 2]);
+    expect(pending.get(`${CELO_CHAIN_ID}:${UBI}`)).toEqual([D - 3, D - 2]);
+
+    const callsBeforeRetry = recorder.of("eth_call").length;
+    setCounterAttempt(2);
+    const second = await checkCountersAfterDaily(
+      [NETWORKS.CELO], summaryAt(FIRST + 43_201), runStartedAt, pending,
+    );
+    const retryDays = [...new Set(recorder.of("eth_call").slice(callsBeforeRetry)
+      .map((c) => String((c.params[0] as { data: string }).data))
+      .filter((data) => data.startsWith(SEL.getClaimerCount))
+      .map((data) => Number(BigInt("0x" + data.slice(10)))))].sort((a, b) => a - b);
+
+    expect(second).toEqual([]);
+    expect(retryDays, "the later read end must not drop the day that failed").toEqual([D - 3, D - 2, D - 1]);
+    expect(pending.has(`${CELO_CHAIN_ID}:${UBI}`), "cleanly compared days are no longer pending").toBe(false);
+  });
+
+  it("5f. a daily counter check refuses mismatched configured and contract period origins", async () => {
     const { recorder } = arrange({ periodStart: PERIOD_START + 86_400 });
 
     const result = await runPipeline(DAILY);
@@ -713,5 +757,201 @@ describe("CONTROLS: when the counter check must not run", () => {
 
     expect(recorder.of("eth_call"), "no eth_call").toHaveLength(0);
     expect(sim.rowsOf("OracleReconciliation")).toHaveLength(0);
+  });
+
+  it("10. skips pending counter-check days when a retry attempt left an unfinished unit on the chain", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const { recorder } = arrange();
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pending = new Map<string, number[]>([[pendingKey, [1194, 1195]]]);
+    const summary = new RunSummary();
+    summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: HEAD - 100,
+    }));
+    summary.add(unit("failed", RAW_LOGS_TABLE, "DUPLICATE_KEYS: extra rows", {
+      chainId: NETWORKS.CELO.chainId, step: "duplicate_check", source: "bigquery",
+    }));
+
+    const units = await checkCountersAfterDaily([NETWORKS.CELO], summary, new Date(RUN_AT), pending);
+
+    expect(units).toEqual([]);
+    expect(recorder.of("eth_call"), "no contract read on an unclean retry").toHaveLength(0);
+    expect(pending.get(pendingKey), "pending days stay queued for the next clean attempt").toEqual([1194, 1195]);
+  });
+
+  it("11. preserves an unresolved read-end block across attempts and retries timestamp lookup when no new oracle capture completes", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const D = protocolDay(RUN_AT);
+    const ledger = new Map<number, LedgerEntry>();
+    for (const day of [D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+
+    let failTimestamp = true;
+    let failCounter = true;
+    const targetBlock = FIRST + 43_201;
+    const recorder = makeWireRecorder({
+      answers: {
+        eth_blockNumber: () => hex(HEAD),
+        eth_getBlockByNumber: (params: unknown[]) => {
+          const n = Number(params[0]);
+          if (n === targetBlock && failTimestamp) throw new Error("RPC_TIMEOUT: block timestamp unavailable");
+          return { number: hex(n), hash: hash32(`b${n}`), timestamp: hex(tsOf(n)) };
+        },
+        eth_call: (params: unknown[]) => {
+          const data = String((params[0] as { data: string }).data);
+          if (data.startsWith(SEL.periodStart)) return "0x" + word(PERIOD_START);
+          if (data.startsWith(SEL.currentDay)) return "0x" + word(D);
+          const day = Number(BigInt("0x" + data.slice(10)));
+          if (data.startsWith(SEL.getClaimerCount) && failCounter) {
+            throw new Error("RPC_TIMEOUT: counter read unavailable");
+          }
+          const entry = ledger.get(day) ?? { claimers: 0, amountRaw: 0n };
+          if (data.startsWith(SEL.getClaimerCount)) return "0x" + word(entry.claimers);
+          if (data.startsWith(SEL.getClaimAmount)) return "0x" + word(entry.amountRaw);
+          throw new Error(`unexpected eth_call data ${data}`);
+        },
+      },
+    });
+    setRpcTransport(recorder.transport);
+
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>();
+    const runStartedAt = new Date(RUN_AT);
+
+    // Attempt 1: oracle captured cleanly, timestamp lookup fails before pending days are saved.
+    const summary1 = new RunSummary();
+    summary1.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: targetBlock,
+    }));
+    const first = await checkCountersAfterDaily([NETWORKS.CELO], summary1, runStartedAt, pendingDays, pendingReadEnds);
+    expect(first).toHaveLength(1);
+    expect(first[0].detail).toContain(`could not read the timestamp of block ${targetBlock}`);
+    expect(pendingReadEnds.get(pendingKey)).toBe(targetBlock);
+    expect(pendingDays.has(pendingKey)).toBe(false);
+
+    // Unclean retry: must still skip while keeping pending read-end queued.
+    const unclean = new RunSummary();
+    unclean.add(unit("failed", RAW_LOGS_TABLE, "RESCAN_FAILED: timeout", {
+      chainId: NETWORKS.CELO.chainId, step: "rescan",
+    }));
+    const callsBeforeUnclean = recorder.of("eth_getBlockByNumber").length;
+    const skipped = await checkCountersAfterDaily([NETWORKS.CELO], unclean, runStartedAt, pendingDays, pendingReadEnds);
+    expect(skipped).toEqual([]);
+    expect(recorder.of("eth_getBlockByNumber").length).toBe(callsBeforeUnclean);
+    expect(pendingReadEnds.get(pendingKey)).toBe(targetBlock);
+
+    // Clean retry with no new oracle capture (e.g. finalized regressed -> nothing_to_fetch), timestamp still fails.
+    const noNewCapture = new RunSummary();
+    noNewCapture.add(unit("nothing_to_fetch", RAW_LOGS_TABLE, "bound regressed", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address,
+    }));
+    noNewCapture.add(unit("completed", RAW_LOGS_TABLE, "other chain done", {
+      chainId: NETWORKS.XDC.chainId, address: A,
+    }));
+    const second = await checkCountersAfterDaily([NETWORKS.CELO], noNewCapture, runStartedAt, pendingDays, pendingReadEnds);
+    expect(second).toHaveLength(1);
+    expect(second[0].detail).toContain(`could not read the timestamp of block ${targetBlock}`);
+    expect(pendingReadEnds.get(pendingKey)).toBe(targetBlock);
+
+    // Clean retry with no new oracle capture: timestamp succeeds, counter read fails -> moves resolved days to pendingDays.
+    failTimestamp = false;
+    const third = await checkCountersAfterDaily([NETWORKS.CELO], noNewCapture, runStartedAt, pendingDays, pendingReadEnds);
+    expect(third).toHaveLength(1);
+    expect(third[0].detail.startsWith("COUNTER_CHECK_UNREADABLE:")).toBe(true);
+    expect(pendingReadEnds.has(pendingKey), "read-end cleared once resolved into pending days").toBe(false);
+    expect(pendingDays.get(pendingKey)).toEqual([D - 2, D - 1]);
+
+    // Clean retry with no new oracle capture: counter read now succeeds -> clears pendingDays.
+    failCounter = false;
+    const fourth = await checkCountersAfterDaily([NETWORKS.CELO], noNewCapture, runStartedAt, pendingDays, pendingReadEnds);
+    expect(fourth).toEqual([]);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
+  });
+
+  it("12. uses the higher read-end block when a later clean attempt captures further before timestamp lookup succeeds", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger } = arrange();
+    for (const day of [D - 3, D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>([[pendingKey, FIRST + 43_199]]);
+    const higherBlock = FIRST + 43_201;
+    const summary = new RunSummary();
+    summary.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: higherBlock,
+    }));
+
+    const units = await checkCountersAfterDaily([NETWORKS.CELO], summary, new Date(RUN_AT), pendingDays, pendingReadEnds);
+
+    expect(units).toEqual([]);
+    expect(recorder.of("eth_getBlockByNumber").map((c) => Number(c.params[0]))).toContain(higherBlock);
+    expect(claimerDaysAsked(recorder), "days chosen from the higher read-end block").toEqual([D - 2, D - 1]);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
+  });
+
+  it("13. queues a completed oracle read-end when a re-scan or duplicate check fails, then validates on a clean nothing_to_fetch retry", async () => {
+    const { checkCountersAfterDaily } = await import("../../src/counter-check.js");
+    const celoUbi = ORACLES.find((o) => o.network.chainId === NETWORKS.CELO.chainId && o.kind === "ubi_daily")!;
+    const D = protocolDay(RUN_AT);
+    const { recorder, ledger } = arrange();
+    for (const day of [D - 3, D - 2, D - 1]) agreeingDay(day, [100n], ledger);
+
+    const pendingKey = `${NETWORKS.CELO.chainId}:${celoUbi.address.toLowerCase()}`;
+    const pendingDays = new Map<string, number[]>();
+    const pendingReadEnds = new Map<string, number>();
+    const runStartedAt = new Date(RUN_AT);
+    const capturedBlock = FIRST + 43_201; // 40055546
+    const smallerBlock = FIRST + 43_199;  // 40055544
+
+    // Attempt 1: oracle RawLogs completed, but re-scan failed on the chain.
+    const rescanFailed = new RunSummary();
+    rescanFailed.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: capturedBlock,
+    }));
+    rescanFailed.add(unit("failed", RAW_LOGS_TABLE, "RESCAN_FAILED: timeout", {
+      chainId: NETWORKS.CELO.chainId, step: "rescan",
+    }));
+    const first = await checkCountersAfterDaily(
+      [NETWORKS.CELO], rescanFailed, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(first).toEqual([]);
+    expect(recorder.of("eth_call"), "deferred while chain is unclean").toHaveLength(0);
+    expect(pendingReadEnds.get(pendingKey)).toBe(capturedBlock);
+
+    // Attempt 2: duplicate check failed with a smaller oracle capture; larger pending read-end is kept.
+    const dupCheckFailed = new RunSummary();
+    dupCheckFailed.add(unit("completed", RAW_LOGS_TABLE, "done", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address, fromBlock: FIRST, toBlock: smallerBlock,
+    }));
+    dupCheckFailed.add(unit("failed", RAW_LOGS_TABLE, "DUPLICATE_CHECK_FAILED: timeout", {
+      chainId: NETWORKS.CELO.chainId, step: "duplicate_check", source: "bigquery",
+    }));
+    const second = await checkCountersAfterDaily(
+      [NETWORKS.CELO], dupCheckFailed, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(second).toEqual([]);
+    expect(recorder.of("eth_call"), "still deferred while chain is unclean").toHaveLength(0);
+    expect(pendingReadEnds.get(pendingKey), "preserves the larger pending read-end").toBe(capturedBlock);
+
+    // Attempt 3: clean retry with only nothing_to_fetch runs using the preserved read-end and clears it.
+    const cleanNoop = new RunSummary();
+    cleanNoop.add(unit("nothing_to_fetch", RAW_LOGS_TABLE, "bound regressed", {
+      chainId: NETWORKS.CELO.chainId, address: celoUbi.address,
+    }));
+    const third = await checkCountersAfterDaily(
+      [NETWORKS.CELO], cleanNoop, runStartedAt, pendingDays, pendingReadEnds,
+    );
+    expect(third).toEqual([]);
+    expect(recorder.of("eth_getBlockByNumber").map((c) => Number(c.params[0]))).toContain(capturedBlock);
+    expect(claimerDaysAsked(recorder)).toEqual([D - 2, D - 1]);
+    expect(pendingReadEnds.size).toBe(0);
+    expect(pendingDays.size).toBe(0);
   });
 });

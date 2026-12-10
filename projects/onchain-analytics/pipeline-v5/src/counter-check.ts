@@ -14,7 +14,7 @@
  * chains, and the mapping of a verification report onto the units and alerts of a run.
  */
 
-import { CONFIG, ORACLES, RAW_LOGS_TABLE } from "./config.js";
+import { CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE } from "./config.js";
 import type { OracleConfig } from "./config.js";
 import { dayOf } from "./oracle.js";
 import { runVerify } from "./reconcile.js";
@@ -63,6 +63,20 @@ export function chainsIngestedCleanly(summary: RunSummary, networks: NetworkConf
   });
 }
 
+/**
+ * What the check talked to, as the unit's source: `oracle:` and the hosts of the state urls the
+ * contract is read from. The same choice `consensusRead` makes (rpc.ts): the state urls, then the
+ * archive urls, then the log urls. A report that compared nothing names no chain id, so the chain
+ * the run asked about is found by its name. Null when the chain is not known.
+ */
+function oracleSourceOf(chainId: number | null, chainName?: string): string | null {
+  const network = Object.values(NETWORKS).find((n) => (chainId === null ? n.name === chainName : n.chainId === chainId));
+  if (!network) return null;
+  const r = network.readers;
+  const urls = r.stateRpcUrls.length > 0 ? r.stateRpcUrls : r.archiveRpcUrls.length > 0 ? r.archiveRpcUrls : r.rpcUrls;
+  return `oracle:${urls.map((u) => new URL(u).host).join("+")}`;
+}
+
 /** What one compared day says, in the words an alert and a unit both use. */
 const dayFacts = (d: DayVerdict): string =>
   `contract ${d.oracleCount}, warehouse ${d.distinctRows} distinct (${d.storedRows} stored), ` +
@@ -96,7 +110,9 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   if (report.outcome === "clean") return [];
 
   const chainIds = new Set(report.checks.map((c) => c.chainId));
-  const fields = { chainId: chainIds.size === 1 ? [...chainIds][0] : null };
+  const chainId = chainIds.size === 1 ? [...chainIds][0] : null;
+  const asked = report.chainsSelected.length === 1 ? report.chainsSelected[0] : undefined;
+  const fields = { chainId, step: "counter_check", source: oracleSourceOf(chainId, asked) };
   const failed = (detail: string): UnitOutcome[] => [unit("failed", RAW_LOGS_TABLE, detail, fields)];
 
   if (report.discrepantUnits > 0) {
@@ -110,8 +126,10 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
   }
 
   if (report.unreadableUnits > 0) {
+    // Every check with an unreadable unit gives its reason, a check that compared some days too:
+    // its text names each unreadable day's error, which is what the retry classifies.
     const why = report.checks
-      .filter((c) => c.unreadableUnits > 0 && c.comparedUnits === 0)
+      .filter((c) => c.unreadableUnits > 0)
       .map((c) => `${c.network} ${c.contractAddress}: ${c.detail}`);
     return failed(`COUNTER_CHECK_UNREADABLE: ${report.summary}${why.length > 0 ? `; ${why.join(" | ")}` : ""}`);
   }
@@ -148,7 +166,9 @@ export function counterCheckUnits(report: VerificationReport): UnitOutcome[] {
 export async function checkCountersAfterDaily(
   networks: NetworkConfig[],
   summary: RunSummary,
-  runStartedAt: Date
+  runStartedAt: Date,
+  pendingCounterCheckDays?: Map<string, number[]>,
+  pendingCounterCheckReadEnds?: Map<string, number>,
 ): Promise<UnitOutcome[]> {
   const units: UnitOutcome[] = [];
 
@@ -158,50 +178,71 @@ export async function checkCountersAfterDaily(
       log.info(`Counter check: no contract counter on ${network.name}, so nothing to compare`);
       continue;
     }
-    if (chainsIngestedCleanly(summary, [network]).length === 0) {
-      const problem = summary.units.find((u) =>
-        u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
-      log.warn(
-        `Counter check skipped on ${network.name}: ` +
-        (problem
-          ? `the run left a ${problem.kind} unit on the chain (first: ${problem.detail.slice(0, 200)})`
-          : "the run completed no RawLogs read on the chain")
-      );
-      continue;
-    }
+    const pendingKey = `${network.chainId}:${oracle.address.toLowerCase()}`;
+    const pendingDays = pendingCounterCheckDays?.get(pendingKey) ?? [];
+    const pendingReadEnd = pendingCounterCheckReadEnds?.get(pendingKey);
+    const hasPending = pendingDays.length > 0 || pendingReadEnd !== undefined;
     const readEnds = summary.units
       .filter((u) =>
         u.kind === "completed" && u.grain === RAW_LOGS_TABLE && u.chainId === network.chainId &&
         (u.address ?? "").toLowerCase() === oracle.address && u.toBlock !== null)
       .map((u) => u.toBlock as number);
-    if (readEnds.length === 0) {
+    if (pendingReadEnd !== undefined) readEnds.push(pendingReadEnd);
+    const unfinished = summary.units.find((u) =>
+      u.chainId === network.chainId && (u.kind === "failed" || u.kind === "incomplete" || u.kind === "refused_budget"));
+    if (unfinished || (!hasPending && chainsIngestedCleanly(summary, [network]).length === 0)) {
+      if (unfinished && readEnds.length > 0) {
+        pendingCounterCheckReadEnds?.set(pendingKey, Math.max(...readEnds));
+      }
+      log.warn(
+        `Counter check skipped on ${network.name}: ` +
+        (unfinished
+          ? `the run left a ${unfinished.kind} unit on the chain (first: ${unfinished.detail.slice(0, 200)})`
+          : "the run completed no RawLogs read on the chain")
+      );
+      continue;
+    }
+    if (readEnds.length === 0 && pendingDays.length === 0) {
       log.warn(
         `Counter check skipped on ${network.name}: this run did not read the contract ${oracle.address} ` +
         `(a run limited with --addresses, or nothing left to fetch for it), so its claims were not read`
       );
       continue;
     }
-    // Where this run's read of the contract ended, as a time: the block's own timestamp, never a
-    // block-rate conversion. Not knowing it means not knowing which days were read.
-    const readEnd = Math.max(...readEnds);
-    const endBlock = await callRotating(network.readers.rpcUrls, 0, "eth_getBlockByNumber", ["0x" + readEnd.toString(16), false]);
-    const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
-    if (!Number.isFinite(readEndSeconds)) {
-      const detail =
-        `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
-        `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
-      log.error(detail);
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
-      continue;
-    }
-    const days = counterCheckDays(oracle, runStartedAt, readEndSeconds);
-    if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
-      log.warn(
-        `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
-        `(${new Date(readEndSeconds * 1000).toISOString()}), earlier than the settle margin, so the days are ` +
-        `chosen from the read end: ${days.join(", ")}`
+    let selectedDays: number[] = [];
+    if (readEnds.length > 0) {
+      // Where this run's read of the contract ended, as a time: the block's own timestamp, never a
+      // block-rate conversion. Not knowing it means not knowing which days were read.
+      const readEnd = Math.max(...readEnds);
+      const endBlock = await callRotating(
+        network.readers.rpcUrls, 0, "eth_getBlockByNumber", ["0x" + readEnd.toString(16), false],
       );
+      const readEndSeconds = endBlock.ok ? Number(endBlock.result?.timestamp) : Number.NaN;
+      if (!Number.isFinite(readEndSeconds)) {
+        pendingCounterCheckReadEnds?.set(pendingKey, readEnd);
+        const detail =
+          `COUNTER_CHECK_UNREADABLE: could not read the timestamp of block ${readEnd}, where this run's read of ` +
+          `${oracle.address} on ${network.name} ended: ${endBlock.errors.join(" | ") || "no usable timestamp"}`;
+        log.error(detail);
+        units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+          chainId: network.chainId, step: "counter_check",
+          source: `rpc:${network.readers.rpcUrls.map((u) => new URL(u).host).join("+")}`,
+        }));
+        continue;
+      }
+      selectedDays = counterCheckDays(oracle, runStartedAt, readEndSeconds);
+      if (readEndSeconds < Math.floor(runStartedAt.getTime() / 1000) - CONFIG.COUNTER_CHECK_SETTLE_HOURS * 3_600) {
+        log.warn(
+          `Counter check on ${network.name}: this run's read of ${oracle.address} ended at block ${readEnd} ` +
+          `(${new Date(readEndSeconds * 1000).toISOString()}), earlier than the settle margin, so the days are ` +
+          `chosen from the read end: ${selectedDays.join(", ")}`
+        );
+      }
     }
+    const days = [...new Set([...pendingDays, ...selectedDays])].sort((a, b) => a - b);
+    if (days.length === 0) continue;
+    pendingCounterCheckDays?.set(pendingKey, days);
+    if (pendingCounterCheckDays) pendingCounterCheckReadEnds?.delete(pendingKey);
 
     let report: VerificationReport;
     try {
@@ -212,7 +253,9 @@ export async function checkCountersAfterDaily(
         ? cause
         : `COUNTER_CHECK_FAILED: ${cause}`;
       log.error(detail, { chain: network.name, days });
-      units.push(unit("failed", RAW_LOGS_TABLE, detail, { chainId: network.chainId }));
+      units.push(unit("failed", RAW_LOGS_TABLE, detail, {
+        chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId),
+      }));
       continue;
     }
 
@@ -228,8 +271,14 @@ export async function checkCountersAfterDaily(
           `COUNTER_CHECK_UNREADABLE: ${notCompared.map((d) => `day ${d}`).join(", ")} on ${network.name} not ` +
           `compared: the contract read at the pinned block had not closed ${notCompared.length === 1 ? "it" : "them"} ` +
           `(a state endpoint behind the chain). ${report.summary}`,
-          { chainId: network.chainId }));
+          { chainId: network.chainId, step: "counter_check", source: oracleSourceOf(network.chainId) }));
       }
+    }
+    if (owed.length === 0) {
+      pendingCounterCheckDays?.delete(pendingKey);
+      pendingCounterCheckReadEnds?.delete(pendingKey);
+    } else {
+      pendingCounterCheckDays?.set(pendingKey, days);
     }
     units.push(...owed);
     if (owed.length === 0) {

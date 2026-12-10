@@ -35,7 +35,7 @@ defaults:
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 350
 
     steps:
       - name: Refuse a production or unconfirmed target

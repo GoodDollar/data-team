@@ -664,7 +664,8 @@ export async function stageAndMerge(
   rows: Record<string, any>[],
   schema: SchemaField[],
   runId: string,
-  window: MergeWindow
+  window: MergeWindow,
+  onReorgSuspects?: (keys: ReadonlySet<string>) => void,
 ): Promise<{
   offered: number; distinct: number; inserted: number; skipped: number; reorgSuspects: number;
   presentKeys: Set<string>; reorgKeys: Set<string>;
@@ -849,6 +850,7 @@ export async function stageAndMerge(
         );
       }
     }
+    if (reorgKeys.size > 0) onReorgSuspects?.(reorgKeys);
 
     // INSERT ONLY. There is deliberately no WHEN MATCHED branch: a key already stored inside the
     // window is skipped, so a stored row is never overwritten, including by a re-read of its own

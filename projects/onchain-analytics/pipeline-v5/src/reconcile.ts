@@ -462,7 +462,10 @@ function dailyCheck(oracle: OracleConfig, r: ReconcileResult): OracleCheck {
       `${r.exactDays}/${r.interiorDays} protocol days exact in ${r.firstDay}..${r.lastDay} ` +
       `at block ${r.pinnedBlock}` +
       (discrepant > 0 ? `, ${discrepant} discrepant` : "") +
-      (unreadable > 0 ? `, ${unreadable} the oracle could not be read for` : ""),
+      (unreadable > 0 ? `, ${unreadable} the oracle could not be read for` : "") +
+      // Each unreadable day's own error, so whoever reads the check (the daily run's retry, its
+      // alert, its PipelineRuns row) sees why: a refused key and a timeout need opposite responses.
+      (r.oracleErrors.length > 0 ? `: ${r.oracleErrors.join(" | ")}` : ""),
     days: r.days,
   };
 }
