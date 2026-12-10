@@ -53,13 +53,14 @@ holds log indices 1, 4, 7, 10, 13, 16, 19 and 22 in the warehouse; the chain als
 The same shape appears at 103,541,459 and at 105,182,364, and each of those three blocks is the
 exact last block of an ingest batch.
 
-Six properties follow from that, and every one of them is load bearing.
+The properties below follow from that, and every one of them is load bearing.
 
 | Property | Why |
 | - | - |
 | The write path is a staging table plus a `MERGE` on the target's own key, `(chain_id, tx_hash, log_index)` for logs and `(chain_id, tx_hash)` for transactions | Re-running a range is free, which is the precondition for everything else here |
 | Every `MERGE` carries a **literal window** on `block_timestamp`, derived from the rows being written, truncated to whole months and padded one month each side | An unscoped `MERGE` scans the whole target. A window that does not cover an already present row inserts a duplicate under the same merge key, which no uniqueness test can see. Both measured |
 | Resume comes from the **coverage ledger**, never from `MAX(block_number)` | A watermark meaning "the furthest row I happen to hold" cannot represent a hole, and this pipeline has already created one |
+| A read **stops at the first failed chunk**, and nothing after it is written | A failed import must not go on to write later blocks above an unread gap. Chunks before the failure are kept, the coverage row lists the rest as not read, and the next run starts again from the last clean capture |
 | Buffers flush on a **block boundary** | A write never splits a block in the first place |
 | A chunk that returns nothing is a **negative to confirm**, not a result | An identical repeated log query on these endpoints returned zero seven times in ten one day and three times in ten the day before, with no errors raised |
 | A short collection is a **failure**, not an empty one | HyperSync announces truncation through `nextBlock`. A caller that ignores it reads truncation as absence |
@@ -181,6 +182,14 @@ Exit codes: `0` everything attempted completed and reconciled, `1` partial, `2` 
 succeeded or the arguments were wrong. Every mode fails closed. A run that skipped a chunk, or
 that found an empty range it could not confirm, does **not** exit zero, and the coverage row it
 leaves behind holds the next run's resume point at or below the gap.
+
+A failed chunk ends that chain's read. The chunks after it are neither read nor written, and each
+contract's coverage row lists the ones its range overlaps as skipped, next to the one that failed;
+the run log and the error message of every contract overlapping the unread span name the stop
+(`STOPPED_AT_FIRST_FAILURE`). Chunks before the failure are written as normal, and the next run
+starts again from the end of the last clean capture, so it reads them again. Other chains in the
+same run still run. An empty range that cannot be confirmed is judged after the read finishes, so
+it fails the run without stopping the read early.
 
 ---
 

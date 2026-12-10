@@ -225,7 +225,7 @@ suite and by small sandbox runs.
 
 | Control | What it does |
 | - | - |
-| Bounded chunks | Ranges are read in fixed block chunks: 20,000 blocks by default on Celo and XDC, 50,000 on Ethereum. A chunk either completes or is recorded as skipped. |
+| Bounded chunks | Ranges are read in fixed block chunks: 20,000 blocks by default on Celo and XDC, 50,000 on Ethereum. A chunk either completes or is recorded as skipped. The first chunk that fails ends that chain's read: the chunks after it are recorded as skipped and nothing after the failure is written. |
 | Block-boundary writes | Buffers are flushed only between blocks, so a write never contains part of a block. |
 | Stage plus MERGE | Rows load into a temporary table in `BlockchainEvents_Staging`, then merge into the target on its key. Re-running a range leaves one row per key. Each MERGE is limited to a literal time window derived from the rows, padded one month on each side. |
 | One writer at a time | A file lease blocks a second process on the same host from writing to the same table. A waiting writer gives up after 15 minutes, exits nonzero, and records the range as incomplete. A dead same-host process is detected and its lease reclaimed immediately; otherwise any lease older than the one-hour stale timeout can be reclaimed by age. **Limit:** this is not a cross-machine lock, and the full production workload has not tested the one-hour timeout boundary. |

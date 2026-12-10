@@ -84,6 +84,31 @@ export function projectChunk(chunk: ChunkResult, member: BatchMember): ChunkResu
 }
 
 /**
+ * Record every chunk after a failed one as not read, so the reader can stop there.
+ *
+ * A read stops at the first chunk that fails and hands nothing after it to the writer, so nothing
+ * after a failure is written. The chunks it never reached are still LISTED in `skipped`, one entry
+ * per planned chunk, because `projectFetchResult` below decides each contract's completeness from
+ * the skipped ranges its own range overlaps: a contract whose range lies wholly after the failure
+ * would otherwise see no skip and be recorded complete over blocks nobody read. One error line
+ * names the stop, and its first block range is the unread span, so it is attributed to exactly the
+ * contracts that span overlaps.
+ */
+export function skipChunksAfterFailure(
+  result: FetchResult,
+  failed: { from: number; to: number },
+  rest: { from: number; to: number }[]
+): void {
+  if (rest.length === 0) return;
+  for (const c of rest) result.skipped.push([c.from, c.to]);
+  result.errors.push(
+    `STOPPED_AT_FIRST_FAILURE: blocks ${rest[0].from}..${rest[rest.length - 1].to} were not read ` +
+    `(${rest.length} chunk(s)) because chunk ${failed.from}..${failed.to} failed, and nothing after ` +
+    `a failed chunk is written`
+  );
+}
+
+/**
  * Project the batched FetchResult onto one member's interval.
  *
  * WHAT EACH FIELD MEANS AFTER PROJECTION, stated because a plausible-looking wrong answer here is

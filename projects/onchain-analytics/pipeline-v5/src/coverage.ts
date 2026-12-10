@@ -3,9 +3,10 @@
  *
  * WHY THE WATERMARK WENT. Resume used to be MAX(block_number) over the data table. That number
  * means "the furthest row I happen to hold", and a number like that CANNOT REPRESENT A HOLE. This
- * pipeline has already created one: a failed chunk is recorded in `skipped` and the loop
- * CONTINUES, later chunks are written to the table during the fetch, and the throw comes after
- * those writes, so the next run resumes from a block above the gap and never looks at it again.
+ * pipeline has already created one: a failed chunk was recorded in `skipped` and the loop
+ * CONTINUED, later chunks were written to the table during the fetch, and the throw came after
+ * those writes, so the next run resumed from a block above the gap and never looked at it again.
+ * (The readers now stop at the first failed chunk, so that sequence no longer writes past a gap.)
  * Measured on a seeded example: a hole at blocks 200 to 299 with clean captures either side gives
  * MAX(block_number) = 301, which is past the hole, while the rule below gives 199, which is at
  * the edge of the last clean capture, so the hole is re-read.
