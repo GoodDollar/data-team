@@ -28,7 +28,7 @@ import { log, RUN_ID } from "../../src/log.js";
 import { captureExitCodeFor } from "../../src/outcome.js";
 import { readerFor } from "../../src/reader.js";
 import {
-  CONFIG, NETWORKS, RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
+  CONFIG, NETWORKS, ORACLES, RAW_LOGS_TABLE, TRANSACTIONS_TABLE,
 } from "../../src/config.js";
 import {
   setBigQueryClient, setReaderOverride, setRpcTransport, setWorkerRunner, setClock, setNotifier,
@@ -72,6 +72,7 @@ let sim: BigQuerySimulator;
 let alerts: string[];
 let confirmBefore: boolean;
 let pauseBefore: number;
+let oraclesBefore: typeof ORACLES;
 
 beforeEach(async () => {
   sim = new BigQuerySimulator();
@@ -84,6 +85,9 @@ beforeEach(async () => {
   confirmBefore = CONFIG.CONFIRM_EMPTY_CHUNKS;
   pauseBefore = CONFIG.RPC_PAUSE_MS;
   CONFIG.CONFIRM_EMPTY_CHUNKS = false;
+  // These tests are about the re-scan. The end-of-run check against the contract's own counters
+  // (daily-counter-check.test.ts) asks the contract through a transport this file does not script.
+  oraclesBefore = ORACLES.splice(0);
   // A day is 18 sub-ranges on three urls; the production pause between calls would make every test
   // here wait for it. The pause is pacing, not behaviour.
   CONFIG.RPC_PAUSE_MS = 0;
@@ -100,6 +104,7 @@ beforeEach(async () => {
 afterEach(() => {
   CONFIG.CONFIRM_EMPTY_CHUNKS = confirmBefore;
   CONFIG.RPC_PAUSE_MS = pauseBefore;
+  ORACLES.push(...oraclesBefore);
   vi.restoreAllMocks();
   resetAdapters();
 });

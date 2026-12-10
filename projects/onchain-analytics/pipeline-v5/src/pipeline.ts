@@ -51,6 +51,7 @@ import { loadChainCoverage, computeResumePoint, type CaptureInterval } from "./c
 import { checkCaptureSpan, checkRunSize } from "./budget.js";
 import { alertStaleness, alertDuplicateKeys } from "./slack.js";
 import { rescanPlanFor, rescanPreviousDay } from "./rescan.js";
+import { checkCountersAfterDaily } from "./counter-check.js";
 import { now, nowIso } from "./adapters.js";
 import { RunSummary, unit, PARENT_GRAIN, type UnitOutcome } from "./outcome.js";
 import type {
@@ -1317,7 +1318,8 @@ async function recordGlobalRefusal(
  */
 export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   // Taken before anything is read, so a capture that runs past midnight cannot move the previous-day
-  // re-scan onto a different day.
+  // re-scan onto a different day, and the counter check's settle margin is measured from the run's
+  // start.
   const runStart = now();
   await ensureInfraTables();
   savedDays.clear();
@@ -1453,6 +1455,16 @@ export async function runPipeline(opts: PipelineOpts): Promise<PipelineResult> {
   }
 
   if (opts.mode === "daily") await checkFreshness(networks);
+
+  // THE CONTRACT'S OWN COUNTERS, last, so it sees every chain's capture, re-scan and duplicate check.
+  // Only a daily run with no explicit range, and only the chains this run ingested cleanly: a
+  // chain that failed or read nothing would report a mismatch that is expected noise. A mismatch
+  // or an unreadable contract is a failed unit, so the run exits nonzero (counter-check.ts).
+  if (opts.mode === "daily" && opts.fromBlock === undefined && opts.toBlock === undefined) {
+    for (const outcome of await checkCountersAfterDaily(inScope, summary, runStart)) {
+      summary.add(outcome);
+    }
+  }
 
   return resultOf(summary, totalRows);
 }

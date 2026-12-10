@@ -1177,9 +1177,12 @@ function uint256FromLogData(dataExpr: string, wordIndex: number): string {
  * declares two different events both called Transfer, a three argument and a four argument form,
  * with different selectors. The topic0 handed in here is COMPUTED from a signature by the caller.
  *
- * Reads through the all-history view. A reconciliation against contract state legitimately spans
- * the whole chain history and therefore has no natural window, which is the one shape the guard
- * refuses and the view exists for.
+ * Without a `window` it reads through the all-history view: a reconciliation over the whole chain
+ * history has no natural window, which is the one shape the guard refuses and the view exists for.
+ * WITH a `window` (the caller named its days) it reads the TABLE under that literal window, so the
+ * engine prunes to the monthly partitions the days fall in and the cost stops growing with history.
+ * The window must cover every protocol day in `firstDay..lastDay` whole, because a day cut at the
+ * edge would be counted short and reported as missing claims.
  */
 export async function warehouseDailyTotals(
   chainId: number,
@@ -1188,13 +1191,17 @@ export async function warehouseDailyTotals(
   periodStart: number,
   amountWordIndex: number,
   firstDay: number,
-  lastDay: number
+  lastDay: number,
+  window?: MergeWindow
 ): Promise<Map<number, { stored: number; distinct: number; amountRaw: bigint; unreadable: number }>> {
+  // The same statement either way; only what the `scoped` CTE reads from differs.
+  const scopedFrom = window
+    ? `${fullTableName(RAW_LOGS_TABLE)} T WHERE ${windowPredicate("T", window)} AND`
+    : `${allHistory(RAW_LOGS_TABLE)} WHERE`;
   const rows = await bqQuery(`
     WITH scoped AS (
       SELECT chain_id, tx_hash, log_index, block_timestamp, log_data
-      FROM ${allHistory(RAW_LOGS_TABLE)}
-      WHERE chain_id = @chainId
+      FROM ${scopedFrom} chain_id = @chainId
         AND contract_address = @address
         AND topic0 = @topic0
     ),

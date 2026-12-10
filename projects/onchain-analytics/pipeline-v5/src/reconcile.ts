@@ -26,8 +26,9 @@ import { releaseScopedNetworks } from "./registry.js";
 import type { ReadOnlyOutcome } from "./outcome.js";
 import { log, RUN_ID } from "./log.js";
 import {
-  pinBlock, readDays, readPeriodStart, readCurrentDay, readInviteStats, dayOf,
+  pinBlock, readDays, readPeriodStart, readCurrentDay, readInviteStats, dayOf, dayWindow,
 } from "./oracle.js";
+import { windowForSeconds } from "./window.js";
 import { warehouseDailyTotals, recordReconciliation, getMaxBlockTimestamp, bqQuery, allHistory } from "./bq.js";
 import { keccak256, toHex } from "viem";
 import type { PipelineOpts } from "./types.js";
@@ -106,7 +107,8 @@ async function warehouseDaySpan(
  */
 export async function reconcileDaily(
   oracle: OracleConfig,
-  days?: number[]
+  days?: number[],
+  requireConfiguredPeriodStart = false
 ): Promise<ReconcileResult | null> {
   if (oracle.kind !== "ubi_daily") return null;
   const network = oracle.network;
@@ -124,13 +126,25 @@ export async function reconcileDaily(
   if (!ps.ok || ps.value === null) {
     throw new Error(`Cannot read periodStart() on ${oracle.address}: ${ps.errors.join("; ")}`);
   }
+  if (ps.value !== oracle.periodStart && requireConfiguredPeriodStart) {
+    throw new Error(
+      `COUNTER_CHECK_UNREADABLE: periodStart() on ${oracle.address} at pinned block ${block} is ${ps.value}, ` +
+      `but config says ${oracle.periodStart}`
+    );
+  }
   if (ps.value !== oracle.periodStart) {
     log.warn(`periodStart() is ${ps.value}, config says ${oracle.periodStart}. Using the contract.`);
   }
   const periodStart = ps.value;
 
   const cd = await readCurrentDay(network, oracle.address, block);
-  const currentDay = cd.ok && cd.value !== null ? cd.value : null;
+  if (!cd.ok || cd.value === null) {
+    throw new Error(
+      `COUNTER_CHECK_UNREADABLE: Cannot read currentDay() on ${network.name} at pinned block ${block}: ` +
+      `${cd.errors.join("; ") || "no usable value"}`
+    );
+  }
+  const currentDay = cd.value;
 
   // Interior days only, unless the caller named days explicitly. The first and last day the
   // warehouse covers are partial by construction and would show a false gap.
@@ -179,8 +193,15 @@ export async function reconcileDaily(
     network, oracle.address, wantedDays, block,
     (done, total) => log.info(`  oracle ${done}/${total} days`)
   );
+  // Named days are a window the caller supplied, so the warehouse is read under exactly those
+  // protocol days (first day's start to the day after the last day's start) and never through the
+  // all-history view, whose cost grows with every day stored. With no days named the span is the
+  // warehouse's own and has no natural window, so the view stays.
+  const window = span === null
+    ? windowForSeconds(dayWindow(firstDay, periodStart)[0], dayWindow(lastDay, periodStart)[1])
+    : undefined;
   const warehouse = await warehouseDailyTotals(
-    network.chainId, oracle.address, topic0, periodStart, oracle.amountWordIndex, firstDay, lastDay
+    network.chainId, oracle.address, topic0, periodStart, oracle.amountWordIndex, firstDay, lastDay, window
   );
 
   const verdicts: DayVerdict[] = [];
@@ -231,7 +252,11 @@ export async function reconcileDaily(
     clean: verdicts.length > 0 && exact === verdicts.length && oracleErrors.length === 0,
   };
 
-  await recordReconciliation(verdicts.map((v) => ({
+  // The verdicts are the finding; the ledger is their history. A ledger write that fails is logged
+  // and must not turn a real disagreement into "could not be read" on the way out, which a throw
+  // from here would, through the per-oracle catch in runVerify.
+  try {
+    await recordReconciliation(verdicts.map((v) => ({
     run_id: RUN_ID,
     chain_id: network.chainId,
     network: network.name,
@@ -248,6 +273,12 @@ export async function reconcileDaily(
     verdict: v.verdict,
     checked_at: new Date().toISOString(),
   })));
+  } catch (e: any) {
+    log.error(
+      `Could not append ${verdicts.length} day(s) for ${oracle.address} on ${network.name} to ` +
+      `OracleReconciliation: ${e?.message ?? e}. The verdicts still decide the check.`
+    );
+  }
 
   return result;
 }
@@ -357,6 +388,8 @@ export interface OracleCheck {
   unreadableUnits: number;
   outcome: "exact" | "discrepant" | "nothing_to_compare" | "unreadable";
   detail: string;
+  /** Each protocol day compared, for a daily ledger. A caller that has to name the bad days reads it. */
+  days?: DayVerdict[];
 }
 
 /**
@@ -430,6 +463,7 @@ function dailyCheck(oracle: OracleConfig, r: ReconcileResult): OracleCheck {
       `at block ${r.pinnedBlock}` +
       (discrepant > 0 ? `, ${discrepant} discrepant` : "") +
       (unreadable > 0 ? `, ${unreadable} the oracle could not be read for` : ""),
+    days: r.days,
   };
 }
 
@@ -511,7 +545,11 @@ function finish(report: VerificationReport): VerificationReport {
  *
  * The rule the type enforces, in one sentence: **a run is clean only when it compared something.**
  */
-export async function runVerify(opts: PipelineOpts): Promise<VerificationReport> {
+export async function runVerify(
+  opts: PipelineOpts,
+  only: (oracle: OracleConfig) => boolean = () => true,
+  requireConfiguredPeriodStart = false
+): Promise<VerificationReport> {
   const report = emptyReport();
   const selected = releaseScopedNetworks(selectedNetworks(opts.chains));
   report.chainsSelected = selected.map((n) => n.name);
@@ -519,7 +557,9 @@ export async function runVerify(opts: PipelineOpts): Promise<VerificationReport>
   // DECIDED-4, the scope leak Unit 1 named: this used to read `oraclesFor(selectedNetworks(...))`
   // with no release-scope filter. It was inert only while ORACLES held XDC entries alone, and
   // this unit adds Celo, which is exactly the change that would have made it bite.
-  const oracles = oraclesFor(selected);
+  // `only` narrows the oracles: the daily counter check asks for one chain's daily counter and
+  // nothing else, so a chain's other oracles (XDC's invite stats read all history) stay out of it.
+  const oracles = oraclesFor(selected).filter(only);
   report.oraclesSelected = oracles.length;
   report.chainsWithNoOracle = selected
     .filter((n) => !oracles.some((o) => o.network.chainId === n.chainId))
@@ -542,7 +582,7 @@ export async function runVerify(opts: PipelineOpts): Promise<VerificationReport>
     // completed XDC comparison on the way out. An oracle that could not be read is recorded as
     // unreadable, which is a finding rather than a pass, and the loop continues.
     try {
-      await checkOracle(oracle, opts, report);
+      await checkOracle(oracle, opts, report, requireConfiguredPeriodStart);
     } catch (e: any) {
       log.error(`${label}: could not be read: ${e.message}`);
       report.checks.push({
@@ -557,11 +597,16 @@ export async function runVerify(opts: PipelineOpts): Promise<VerificationReport>
 }
 
 /** One oracle's contribution, appended to the report. Throws only on an unreadable chain. */
-async function checkOracle(oracle: OracleConfig, opts: PipelineOpts, report: VerificationReport): Promise<void> {
+async function checkOracle(
+  oracle: OracleConfig,
+  opts: PipelineOpts,
+  report: VerificationReport,
+  requireConfiguredPeriodStart: boolean
+): Promise<void> {
   const label = `${oracle.address} on ${oracle.network.name}`;
 
   if (oracle.kind === "ubi_daily") {
-    const r = await reconcileDaily(oracle, opts.days);
+    const r = await reconcileDaily(oracle, opts.days, requireConfiguredPeriodStart);
     if (!r) {
       // The warehouse holds no rows for this contract, or the window contains no frozen day.
       // Before the type existed this was a `continue` and the run still ended clean, which is
@@ -609,6 +654,9 @@ async function checkOracle(oracle: OracleConfig, opts: PipelineOpts, report: Ver
     report.checks.push(statsCheck(oracle, r));
   }
 
+  // A log line, and an all-history scan to produce it. With days named the caller is a targeted
+  // check (the end of a daily run, or a re-check after a repair) and does not want that scan.
+  if (opts.days && opts.days.length > 0) return;
   const maxTs = await getMaxBlockTimestamp(RAW_LOGS_TABLE, oracle.network.chainId);
   if (maxTs) log.info(`  newest block_timestamp on chain ${oracle.network.chainId}: ${maxTs.toISOString()}`);
 }

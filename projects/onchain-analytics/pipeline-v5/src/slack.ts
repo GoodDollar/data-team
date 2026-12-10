@@ -121,6 +121,32 @@ export async function alertRescanFoundMissing(
   });
 }
 
+/**
+ * The end-of-run check against a contract's own daily counters found a day that disagrees. Sent on
+ * its own, as well as failing the run, because the general failure alert carries only the first few
+ * problems cut short and the day numbers are what someone needs to start from.
+ */
+export async function alertCounterMismatch(
+  runId: string,
+  network: string,
+  address: string,
+  lines: string[]
+): Promise<void> {
+  const headline = `:rotating_light: Contract counter check failed on ${network}`;
+  await postToSlack({
+    text: headline,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: [headline, `Contract ${address}`, ...lines, `Run ${runId}`].join("\n"),
+        },
+      },
+    ],
+  });
+}
+
 export async function alertStaleness(
   tableId: string,
   network: string,

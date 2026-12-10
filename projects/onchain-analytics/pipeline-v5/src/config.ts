@@ -133,6 +133,15 @@ export const CONFIG = {
   HYPERSYNC_RETRIES: envInt("HYPERSYNC_RETRIES", 5),
   FRESHNESS_THRESHOLD_HOURS: envInt("FRESHNESS_THRESHOLD_HOURS", 36),
 
+  /**
+   * Hours a protocol day must have ended before a daily run checks it against the contract's own
+   * counters. The daily read stops about 97 minutes behind the head on Celo (the finality margin,
+   * 5,790 blocks at one second), so a day that ended less than that before the run may not be fully
+   * read yet and would be reported as missing claims. Three hours clears the lag with room. A time
+   * margin, not a block conversion: no block-to-time arithmetic.
+   */
+  COUNTER_CHECK_SETTLE_HOURS: envInt("COUNTER_CHECK_SETTLE_HOURS", 3),
+
   // B7. Every network read is time bounded. Node's fetch has no default timeout and the
   // HyperSync client retries internally without bound, so a hung socket is indistinguishable
   // from slow work. One backfill in this project hung indefinitely on exactly that.
