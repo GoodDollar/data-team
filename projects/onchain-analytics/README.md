@@ -174,7 +174,7 @@ Production schema changes and production ingestion need separately approved iden
 
 ### Prerequisites
 
-- Node.js LTS (v20+)
+- Node.js LTS (v22+)
 - Google Cloud SDK (`gcloud`, `bq`)
 - `gcloud auth application-default login` for metadata reads, dbt development, and labelled
   sandbox validation. A personal login is **not** a production writer: as measured on
